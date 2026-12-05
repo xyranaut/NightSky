@@ -45,5 +45,11 @@ void Planets(double jd, PlanetSeen out[kPlanets]);
 // about a tenth of a degree) and its age through the month: 0 new, 0.25
 // first quarter, 0.5 full, 0.75 last quarter.
 void Moon(double jd, Vec3* dir, double* age);
+// How much of the moon is lit (0 new, 1 full), from its age.
+double MoonLit(double age);
+// How much light the moon keeps in the earth's shadow: 1 outside it, a
+// little in the penumbra less, about 0.05 deep in the umbra (a lunar
+// eclipse: 9 December 1992, total over the Americas).
+double MoonEclipse(double jd);
 
 }  // namespace nightsky

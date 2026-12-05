@@ -168,19 +168,41 @@ void Planets(double jd, PlanetSeen out[kPlanets]) {
   }
 }
 
-void Moon(double jd, Vec3* dir, double* age) {
-  const double d = jd - 2451545.0, t = d / 36525;
+// The moon's ecliptic longitude and latitude, and the sun's longitude
+// (degrees, of the date).
+void MoonSun(double jd, double* lambda, double* beta, double* sun) {
+  const double d = jd - 2451545.0;
   const double l = 218.316 + 13.176396 * d, m = (134.963 + 13.064993 * d) * kDeg;
   const double f = (93.272 + 13.229350 * d) * kDeg, dd = (297.850 + 12.190749 * d) * kDeg;
   const double ms = (357.529 + 0.98560028 * d) * kDeg;
-  const double lambda = l + 6.289 * std::sin(m) + 1.274 * std::sin(2 * dd - m) + 0.658 * std::sin(2 * dd) -
-                        0.186 * std::sin(ms) - 0.059 * std::sin(2 * dd - 2 * m) - 0.057 * std::sin(2 * dd - ms - m) +
-                        0.053 * std::sin(2 * dd + m) - 0.046 * std::sin(2 * dd - ms) - 0.041 * std::sin(m - ms) -
-                        0.035 * std::sin(dd) + 0.031 * std::sin(m + ms);
-  const double beta =
-      5.128 * std::sin(f) + 0.281 * std::sin(m + f) + 0.278 * std::sin(m - f) + 0.173 * std::sin(2 * dd - f);
-  *dir = FromEcliptic(lambda, beta, 23.43929 - 0.01300417 * t);
-  const double sun = 280.459 + 0.98564736 * d + 1.915 * std::sin(ms) + 0.020 * std::sin(2 * ms);
+  *lambda = l + 6.289 * std::sin(m) + 1.274 * std::sin(2 * dd - m) + 0.658 * std::sin(2 * dd) -
+            0.186 * std::sin(ms) - 0.059 * std::sin(2 * dd - 2 * m) - 0.057 * std::sin(2 * dd - ms - m) +
+            0.053 * std::sin(2 * dd + m) - 0.046 * std::sin(2 * dd - ms) - 0.041 * std::sin(m - ms) -
+            0.035 * std::sin(dd) + 0.031 * std::sin(m + ms);
+  *beta = 5.128 * std::sin(f) + 0.281 * std::sin(m + f) + 0.278 * std::sin(m - f) + 0.173 * std::sin(2 * dd - f);
+  *sun = 280.459 + 0.98564736 * d + 1.915 * std::sin(ms) + 0.020 * std::sin(2 * ms);
+}
+
+double MoonLit(double age) { return 0.5 * (1 - std::cos(2 * kPi * age)); }
+
+double MoonEclipse(double jd) {
+  double lambda, beta, sun;
+  MoonSun(jd, &lambda, &beta, &sun);
+  // Its distance from the shadow's middle (opposite the sun), degrees;
+  // the umbra about 0.70 degrees across from the middle, the penumbra 1.25,
+  // the moon 0.26 itself.
+  const double dl = Wrap360(lambda - sun) - 180;
+  const double gap = std::sqrt(dl * dl + beta * beta);
+  if (gap > 1.25 + 0.26) return 1;
+  if (gap > 0.70 + 0.26) return 1 - 0.25 * (1.51 - gap) / 0.55;  // the penumbra: a little dimmer
+  if (gap > 0.70 - 0.26) return 0.75 - 0.70 * (0.96 - gap) / 0.52;  // going in
+  return 0.05;  // deep in the umbra
+}
+
+void Moon(double jd, Vec3* dir, double* age) {
+  double lambda, beta, sun;
+  MoonSun(jd, &lambda, &beta, &sun);
+  *dir = FromEcliptic(lambda, beta, 23.43929 - 0.01300417 * (jd - 2451545.0) / 36525);
   *age = Wrap360(lambda - sun) / 360;
 }
 

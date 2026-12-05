@@ -4,15 +4,28 @@
 // hangs low due south, its phase the day of the month. NightSky draws the
 // sky over the place the camera is, at the game's time and date:
 //
-//  - the 2,887 stars the eye sees on a dark night (src/stars.inc, from the
-//    Yale Bright Star Catalogue), where they are, as bright as they are and
-//    of their colour, turning through the night, dimmer near the horizon,
-//    fewer under the cities' lights, twinkling;
+//  - the stars the eye sees (src/stars.inc, from the Yale Bright Star
+//    Catalogue: 8,404 to magnitude 6.5), where they are, as bright as they
+//    are and of their colour, turning through the night, dimmer near the
+//    horizon, fewer under the cities' lights, more the higher you are (Mount
+//    Chiliad's top, a tower's roof, a plane at night: less air and haze
+//    above), twinkling;
 //  - Mercury, Venus, Mars, Jupiter and Saturn where they are that night;
 //  - the Milky Way where the sky is dark enough (the desert, the country,
 //    not the cities), across the sky as it lies, its bright middle in
 //    Sagittarius and the dark rift through Aquila and Cygnus;
-//  - the moon where it is, rising and setting as it does, in its phase.
+//  - the moon where it is, rising and setting as it does, in its phase,
+//    dimmed in a lunar eclipse on the real dates (9 December 1992);
+//  - meteors: now and then one, and the year's showers on their nights
+//    (the Perseids, the Geminids and the rest), from their radiants.
+//
+// What you see depends on where you are and what you've seen, as in life:
+// the lights of the places around (the cities' cores brightest, the towns
+// less, the country dark: the sky over you, and each place's glow low on the
+// horizon towards it, seen from far off), the height (more stars above the
+// air's haze), the moon (a bright one washes the faint stars and the Milky
+// Way out), and the eyes' adaptation (out of a lit room or a city, the faint
+// stars come out over a minute or so; bright lights take it away again).
 //
 // Where: the map is laid over California and Nevada (Los Santos on Los
 // Angeles, San Fierro on San Francisco, Las Venturas on Las Vegas): the
@@ -74,12 +87,15 @@ auto& g_sprite_flag = *reinterpret_cast<uint8_t*>(0x00C3E030);
 
 using CalcScreenCoorsFn = bool(__cdecl*)(const RwV3d*, RwV3d*, float*, float*, bool, bool);
 const auto CalcScreenCoors = reinterpret_cast<CalcScreenCoorsFn>(0x0070CE30);
+CalcScreenCoorsFn g_moon_next = CalcScreenCoors, g_star_next[2] = {CalcScreenCoors, CalcScreenCoors};
 using RenderSpriteFn = void(__cdecl*)(float, float, float, float, float, uint8_t, uint8_t, uint8_t, int16_t, float,
                                       uint8_t);
 const auto RenderBufferedOneXLUSprite = reinterpret_cast<RenderSpriteFn>(0x0070E4A0);
 const auto FlushSpriteBuffer = reinterpret_cast<void(__cdecl*)()>(0x0070CF20);
 const auto InitSpriteBuffer = reinterpret_cast<void(__cdecl*)()>(0x0070CFB0);
-const auto CloudsRender = reinterpret_cast<void(__cdecl*)()>(0x00713950);
+// What the calls NightSky takes went to before it (the game's, or another
+// plugin's that took them first: a clouds mod), called on from NightSky's.
+void(__cdecl* CloudsRender)() = reinterpret_cast<void(__cdecl*)()>(0x00713950);
 
 // The calls NightSky takes: CClouds::Render's (two: the scene and its
 // mirror), and in it CalcScreenCoors for the moon and for the game's stars.
@@ -100,6 +116,7 @@ void RenderState(int state, uintptr_t value) {
 enum class DateMode { Story, Today, Fixed };
 struct Settings {
   bool stars = true, planets = true, galaxy = true, moon = true, city_lights = true;
+  bool adaptation = true, meteors = true, moonlight = true;
   DateMode date = DateMode::Story;
   int year = 1992, month = 1, day = 1;  // Fixed's date; Story's start
   float brightness = 1.0f;
@@ -116,6 +133,9 @@ void ReadSettings(HMODULE self) {
   g_set.galaxy = on("MilkyWay", true);
   g_set.moon = on("Moon", true);
   g_set.city_lights = on("CityLights", true);
+  g_set.adaptation = on("EyeAdaptation", true);
+  g_set.meteors = on("Meteors", true);
+  g_set.moonlight = on("Moonlight", true);
   char text[64];
   GetPrivateProfileStringA("NightSky", "Date", "Story", text, sizeof text, path);
   g_set.date = !_stricmp(text, "Today") ? DateMode::Today : !_stricmp(text, "Fixed") ? DateMode::Fixed : DateMode::Story;
@@ -148,12 +168,12 @@ const CatalogStar kCatalog[] = {
 
 // What is drawn: its direction (of the date), magnitude, colour, twinkle.
 struct Light {
-  Vec3 j2000;          // as catalogued
-  float x, y, z;       // of the date
-  float mag;
-  float r, g, b;
-  float freq, phase;   // its twinkle (0: steady)
-  float size = 1;      // the galaxy's glow: bigger
+  Vec3 j2000;                     // as catalogued
+  float x = 0, y = 0, z = 0;      // of the date
+  float mag = 0;
+  float r = 1, g = 1, b = 1;
+  float freq = 0, phase = 0;      // its twinkle (0: steady)
+  float size = 1;                 // the galaxy's glow: bigger
 };
 std::vector<Light> g_stars, g_glow;
 double g_precessed_for = -1;  // the date the directions are of
@@ -255,20 +275,54 @@ void Where(float x, float y, double* lat, double* lon) {
   *lon = flon[0] * x + flon[1] * y + flon[2];
 }
 
-// The faintest star seen there: 5.5 in the desert, about 3 under a city.
-float Limit(float x, float y) {
-  if (!g_set.city_lights) return 5.5f;
-  struct City {
-    float x, y, r;
-  };
-  static const City kCities[] = {{1800, -1500, 1300}, {-2000, 500, 1000}, {2100, 1600, 1000}};
-  float glow = 0;
-  for (const City& c : kCities) {
-    const float d2 = ((x - c.x) * (x - c.x) + (y - c.y) * (y - c.y)) / (c.r * c.r);
-    glow = std::max(glow, std::exp(-d2));
+// The places that light the night (the game's x, y; how bright; how far
+// their light reaches): the cities' cores, their spread and airports, the
+// towns. Over one, the sky is washed out; from afar, its glow lies low on
+// the horizon towards it.
+struct LightPlace {
+  float x, y, bright, reach;
+};
+constexpr LightPlace kLights[] = {
+    {1500, -1600, 1.0f, 600},  {1900, -1700, 0.8f, 1300}, {500, -1700, 0.6f, 600}, {1800, -2450, 0.6f, 400},  // Los Santos
+    {-1900, 900, 1.0f, 500},   {-2100, 400, 0.8f, 1000},  {-1350, -150, 0.5f, 400},                         // San Fierro
+    {2050, 1500, 1.2f, 500},   {1900, 1900, 0.8f, 1000},  {1500, 1450, 0.5f, 400},                          // Las Venturas
+    {2300, 60, 0.3f, 250},     {1320, 300, 0.3f, 250},    {680, -530, 0.3f, 250},  {240, -130, 0.3f, 250},  // Red County
+    {-2150, -2400, 0.3f, 250}, {-2500, 2300, 0.3f, 250},  {-150, 1100, 0.3f, 250}, {-1450, 2600, 0.25f, 250},
+    {-760, 1520, 0.2f, 200},   {-220, 2700, 0.2f, 200},   {200, 1900, 0.4f, 300},  {-400, 2250, 0.15f, 200},
+};
+
+// The lights around: how washed out the sky is overhead (0 dark .. 1 a
+// city's core), and the glow on the horizon, a direction (east, north) as
+// long as it is bright. Less of both higher up.
+struct Glow {
+  float over = 0, dome[2] = {0, 0};
+};
+Glow Lights(float x, float y, float z) {
+  Glow g;
+  if (!g_set.city_lights) return g;
+  const float above = std::exp(-std::max(z, 0.0f) / 1500);
+  for (const LightPlace& l : kLights) {
+    const float dx = l.x - x, dy = l.y - y, d = std::sqrt(dx * dx + dy * dy) + 1;
+    g.over += l.bright * std::exp(-(d * d) / (l.reach * l.reach));
+    const float distant = l.bright * std::exp(-d / (2.5f * l.reach)) * (1 - std::exp(-(d * d) / (l.reach * l.reach)));
+    g.dome[0] += distant * dx / d;
+    g.dome[1] += distant * dy / d;
   }
-  return 5.5f - 2.5f * glow;
+  g.over = std::min(g.over, 1.3f) * above;
+  g.dome[0] *= above, g.dome[1] *= above;
+  return g;
 }
+
+// The faintest star seen from there before the moon and the eyes: 5.5 in
+// the desert at sea level, about 3 under a city's core, 6.5 from Mount
+// Chiliad's top (about 530 m: less air and haze above) or a plane.
+float Limit(float z, const Glow& g) {
+  const float high = 1 - std::exp(-std::max(z, 0.0f) / 400);
+  return 5.5f + 1.0f * high - 2.5f * std::min(g.over, 1.0f);
+}
+// How much the air dims a star near the horizon (magnitudes per air mass),
+// less higher up.
+float Extinction(float z) { return 0.25f * std::exp(-std::max(z, 0.0f) / 800); }
 
 // The game's moment as a Julian date (UT).
 double Now(float minutes) {
@@ -315,7 +369,9 @@ struct Moment {
   float cam[3], fwd[3];
   float night;    // 0 day .. 1 night (the game's sky)
   float clear;    // 1 - fog and cloud
-  float limit;    // the faintest magnitude seen
+  float limit;    // the faintest magnitude seen overhead
+  float extinction;  // per air mass
+  float dome[2];  // the lights' glow on the horizon (east, north)
   float secs;     // for the twinkle
   Frame frame;
   double jd;
@@ -328,7 +384,12 @@ void Draw(const Moment& m, const Light& l, float mag, float scale) {
   if (d[0] * m.fwd[0] + d[1] * m.fwd[1] + d[2] * m.fwd[2] < 0.1f) return;  // (behind the camera)
   // The air: dimmer towards the horizon (an air mass's extinction).
   const float airmass = 1 / (d[2] + 0.025f);
-  const float seen = mag + 0.25f * (std::min(airmass, 12.0f) - 1);
+  float seen = mag + m.extinction * (std::min(airmass, 12.0f) - 1);
+  // A place's glow low on the horizon towards it.
+  if (const float dome = d[0] * m.dome[0] + d[1] * m.dome[1]; dome > 0) {
+    const float low = 1 - d[2];
+    seen += 2.2f * dome * low * low / (std::sqrt(d[0] * d[0] + d[1] * d[1]) + 0.01f);
+  }
   const float limit = m.limit - 6.5f * (1 - m.night);  // (only the brightest in twilight)
   if (seen > limit) return;
   float v = std::clamp(1.25f - 0.19f * seen, 0.18f, 1.0f) * Smooth(limit, limit - 0.8f, seen);
@@ -358,12 +419,17 @@ void DrawSky(const Moment& m) {
   InitSpriteBuffer();
   // The galaxy, where the sky is dark enough, before the stars.
   if (g_set.galaxy) {
-    const float seen = Smooth(4.4f, 5.4f, m.limit) * m.night;
+    const float seen = Smooth(4.4f, 5.4f, m.limit) * (0.8f + 0.4f * Smooth(5.5f, 6.5f, m.limit)) * m.night;
     if (seen > 0.02f)
       for (const Light& g : g_glow) Draw(m, g, 2.5f, 0.11f * seen * g.phase);
   }
-  if (g_set.stars)
-    for (const Light& s : g_stars) Draw(m, s, s.mag, 1);
+  if (g_set.stars) {
+    const float faintest = m.limit - 6.5f * (1 - m.night);
+    for (const Light& s : g_stars) {
+      if (s.mag > faintest) break;  // (brightest first: the rest are fainter still)
+      Draw(m, s, s.mag, 1);
+    }
+  }
   if (g_set.planets) {
     PlanetSeen p[kPlanets];
     Planets(m.jd, p);
@@ -396,15 +462,29 @@ void RestoreClock() {
   g_clock_set = false;
 }
 
-void PlaceMoon(const Moment& m) {
+// Where the moon is in the sky (east, north, up), its age and how much light
+// it keeps (an eclipse).
+struct MoonNow {
+  float d[3];
+  double age, eclipse;
+};
+MoonNow MoonAt(const Moment& m) {
+  MoonNow n;
   Vec3 dir;
-  double age;
-  Moon(m.jd, &dir, &age);
-  const Light l = {{}, float(dir.x), float(dir.y), float(dir.z)};
-  const float d[3] = {m.frame.To(l, 0), m.frame.To(l, 1), m.frame.To(l, 2)};
+  Moon(m.jd, &dir, &n.age);
+  Light l;
+  l.x = float(dir.x), l.y = float(dir.y), l.z = float(dir.z);
+  for (int k = 0; k < 3; k++) n.d[k] = m.frame.To(l, k);
+  n.eclipse = MoonEclipse(m.jd);
+  return n;
+}
+
+void PlaceMoon(const Moment& m, const MoonNow& moon) {
+  const double age = moon.age;
+  const float* d = moon.d;
   // The game's moon is as bright as 220 less the minutes from 03:40 (at most
   // 220), times what fog and cloud leave: the time that gives this brightness.
-  const int bright = int(220 * m.night * Smooth(-0.01f, 0.1f, d[2]));
+  const int bright = int(220 * m.night * Smooth(-0.01f, 0.1f, d[2]) * float(moon.eclipse));
   if (bright >= 2 && float(bright) * m.clear >= 2) {
     for (int i = 0; i < 3; i++) (&g_moon_at.x)[i] = m.cam[i] + d[i] * kDistance;
     g_was_seconds = g_seconds, g_was_minutes = g_minutes, g_was_hours = g_hours;
@@ -426,9 +506,138 @@ void PlaceMoon(const Moment& m) {
   }
 }
 
+// ---- meteors
+
+// The year's showers: their peak (month, day), how many days either side,
+// meteors a minute at the peak (as seen here: fewer than in life, for the
+// screen's sake), and the radiant they stream from (degrees, J2000).
+struct Shower {
+  int month, day;
+  float width, per_minute, ra, dec;
+};
+constexpr Shower kShowers[] = {
+    {1, 3, 0.6f, 5, 230, 49},   // Quadrantids
+    {4, 22, 1.0f, 1.5f, 272, 33},  // Lyrids
+    {5, 6, 3.0f, 2, 338, -1},   // Eta Aquariids
+    {8, 12, 2.5f, 5, 48, 58},   // Perseids
+    {10, 21, 2.0f, 1.5f, 95, 16},  // Orionids
+    {11, 17, 1.0f, 1.5f, 152, 22},  // Leonids
+    {12, 14, 1.5f, 6, 112, 33},  // Geminids
+};
+constexpr float kSporadicPerMinute = 0.4f;
+
+struct Meteor {
+  float p0[3], t[3];  // where it starts (east, north, up) and the way it goes
+  float speed;        // radians a second
+  float life, age;    // seconds
+  float mag;
+};
+std::vector<Meteor> g_meteors;
+
+float Dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+void Normalize(float v[3]) {
+  const float n = std::sqrt(Dot(v, v)) + 1e-9f;
+  for (int k = 0; k < 3; k++) v[k] /= n;
+}
+
+// A meteor from a radiant (east, north, up): somewhere 10 to 60 degrees
+// from it, going away from it.
+void Spawn(const float r[3], float mag) {
+  float a[3] = {r[1], -r[0], 0};  // (some direction across the radiant)
+  if (Dot(a, a) < 1e-4f) a[0] = 1, a[1] = 0, a[2] = 0;
+  Normalize(a);
+  const float b[3] = {r[1] * a[2] - r[2] * a[1], r[2] * a[0] - r[0] * a[2], r[0] * a[1] - r[1] * a[0]};
+  const float spin = float(2 * kPi) * Random(), off = float((10 + 50 * Random()) * kDeg);
+  Meteor m;
+  for (int k = 0; k < 3; k++)
+    m.p0[k] = r[k] * std::cos(off) + (a[k] * std::cos(spin) + b[k] * std::sin(spin)) * std::sin(off);
+  if (m.p0[2] < 0.15f) return;
+  for (int k = 0; k < 3; k++) m.t[k] = m.p0[k] - r[k];
+  const float along = Dot(m.t, m.p0);
+  for (int k = 0; k < 3; k++) m.t[k] -= m.p0[k] * along;
+  Normalize(m.t);
+  m.speed = float((15 + 25 * Random()) * kDeg);
+  m.life = 0.35f + 0.6f * Random();
+  m.age = 0;
+  m.mag = mag;
+  if (g_meteors.size() < 6) g_meteors.push_back(m);
+}
+
+// This frame's new meteors (dt seconds), and those under way drawn: a head
+// and a fading trail.
+void Meteors(const Moment& m, float dt) {
+  if (m.night > 0.6f && m.clear > 0.5f) {
+    int year, month;
+    double day;
+    CalendarDate(m.jd, &year, &month, &day);
+    for (const Shower& s : kShowers) {
+      double off = m.jd - JulianDay(year, s.month, s.day);
+      if (off > 182) off -= 365.25;
+      if (off < -182) off += 365.25;
+      const float activity = std::exp(-float(off * off) / (s.width * s.width));
+      if (activity < 0.02f) continue;
+      Vec3 v = FromRaDec(s.ra * kDeg, s.dec * kDeg);
+      double pm[3][3];
+      Precession(m.jd, pm);
+      v = Apply(pm, v);
+      Light r;
+      r.x = float(v.x), r.y = float(v.y), r.z = float(v.z);
+      const float rad[3] = {m.frame.To(r, 0), m.frame.To(r, 1), m.frame.To(r, 2)};
+      if (rad[2] <= 0) continue;  // (its radiant below the horizon: none)
+      if (Random() < s.per_minute * activity * rad[2] * dt / 60) Spawn(rad, 3.5f * Random() - 1);
+    }
+    if (Random() < kSporadicPerMinute * dt / 60) {
+      float r[3] = {2 * Random() - 1, 2 * Random() - 1, 2 * Random() - 1};
+      Normalize(r);
+      Spawn(r, 1 + 2.5f * Random());
+    }
+  }
+  for (size_t i = 0; i < g_meteors.size();) {
+    Meteor& e = g_meteors[i];
+    e.age += dt;
+    if (e.age > e.life) {
+      g_meteors.erase(g_meteors.begin() + i);
+      continue;
+    }
+    const float fade = std::sin(float(kPi) * e.age / e.life);  // (brightens, then goes out)
+    for (int k = 0; k < 8; k++) {
+      const float back = e.age - 0.02f * k;
+      if (back < 0) break;
+      const float ang = e.speed * back;
+      Light l;
+      l.x = e.p0[0] * std::cos(ang) + e.t[0] * std::sin(ang);
+      l.y = e.p0[1] * std::cos(ang) + e.t[1] * std::sin(ang);
+      l.z = e.p0[2] * std::cos(ang) + e.t[2] * std::sin(ang);
+      // (already east, north, up: drawn through an identity frame)
+      Moment local = m;
+      local.frame = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+      local.dome[0] = local.dome[1] = 0;
+      l.r = 1, l.g = 0.97f, l.b = 0.9f;
+      l.freq = 0;
+      l.size = 0.8f - 0.07f * k;
+      Draw(local, l, e.mag + 0.35f * k + 2.5f * (1 - fade), 1);
+    }
+    i++;
+  }
+}
+
+// ---- the eyes: dark adaptation
+
+float g_adapt = 0;          // 0 light-adapted .. 1 adapted to the dark
+uint32_t g_last_ms = 0;
+
+// Over about a minute in the dark the faint stars come out; lights (a city's,
+// a lit room's) take it away again in a few seconds.
+void Adapt(const Moment& m, float over, float dt) {
+  const float target = g_set.adaptation ? m.night * (1 - 0.8f * std::min(over, 1.0f)) : 1;
+  const float tau = target > g_adapt ? 40.0f : 3.0f;
+  g_adapt += (target - g_adapt) * std::min(1.0f, dt / tau);
+}
+
 // CClouds::Render, through NightSky.
 void __cdecl CloudsRenderHook() {
   if (g_area != 0) {
+    g_adapt = 0;  // (indoors: lit)
     CloudsRender();
     return;
   }
@@ -441,15 +650,35 @@ void __cdecl CloudsRenderHook() {
   // either side.
   m.night = minutes >= 1200 ? Smooth(1200, 1320, minutes) : 1 - Smooth(240, 360, minutes);
   m.clear = Clamp01(1 - std::max(g_fog, g_cloud));
-  m.limit = Limit(m.cam[0], m.cam[1]) - 3 * (1 - m.clear);
+  const uint32_t now_ms = g_time_ms;
+  const float dt = g_last_ms && now_ms > g_last_ms ? std::min(float(now_ms - g_last_ms) / 1000, 0.25f) : 0;
+  g_last_ms = now_ms;
+  const Glow glow = Lights(m.cam[0], m.cam[1], m.cam[2]);
+  m.dome[0] = glow.dome[0], m.dome[1] = glow.dome[1];
+  m.limit = Limit(m.cam[2], glow) - 3 * (1 - m.clear);
+  m.extinction = Extinction(m.cam[2]);
+  Adapt(m, glow.over, dt);
+  if (g_set.adaptation) m.limit -= 1.3f * (1 - g_adapt);
   m.secs = float(g_time_ms % 600000u) / 1000;
   m.jd = Now(minutes);
   double lat, lon;
   Where(m.cam[0], m.cam[1], &lat, &lon);
   m.frame = Local(lat, SiderealDegrees(m.jd, lon));
   Precess(m.jd);
-  if (m.night > 0.01f && m.clear > 0.01f && (g_set.stars || g_set.planets || g_set.galaxy)) DrawSky(m);
-  if (g_set.moon) PlaceMoon(m);
+  const MoonNow moon = MoonAt(m);
+  // A bright moon up washes out the faint stars and the Milky Way.
+  if (g_set.moonlight)
+    m.limit -= 1.8f * float(MoonLit(moon.age) * moon.eclipse) * Smooth(-0.05f, 0.3f, moon.d[2]);
+  if (m.night > 0.01f && m.clear > 0.01f && (g_set.stars || g_set.planets || g_set.galaxy || g_set.meteors)) {
+    DrawSky(m);
+    if (g_set.meteors) {
+      g_sprite_flag = 0;
+      InitSpriteBuffer();
+      Meteors(m, dt);
+      FlushSpriteBuffer();
+    }
+  }
+  if (g_set.moon) PlaceMoon(m, moon);
   CloudsRender();
   g_moon_pending = false;
   RestoreClock();
@@ -463,26 +692,27 @@ bool __cdecl MoonCoorsHook(const RwV3d* in, RwV3d* out, float* w, float* h, bool
   if (g_moon_pending) {
     g_moon_pending = false;
     RestoreClock();
-    return CalcScreenCoors(&g_moon_at, out, w, h, far_check, near_check);
+    return g_moon_next(&g_moon_at, out, w, h, far_check, near_check);
   }
-  return CalcScreenCoors(in, out, w, h, far_check, near_check);
+  return g_moon_next(in, out, w, h, far_check, near_check);
 }
 
-// The game's stars' CalcScreenCoors: not on the screen, with NightSky's on.
+// The game's stars' CalcScreenCoors (its eleven, its big one): not on the
+// screen, with NightSky's on.
+template <int K>
 bool __cdecl StarCoorsHook(const RwV3d* in, RwV3d* out, float* w, float* h, bool far_check, bool near_check) {
   if (g_set.stars && g_area == 0) return false;
-  return CalcScreenCoors(in, out, w, h, far_check, near_check);
+  return g_star_next[K](in, out, w, h, far_check, near_check);
 }
 
 // ---- hooking
 
-// The call at `at` (E8 rel32) to `want`, made a call to `to`; false if it
-// isn't that call (not the 1.0 US game, or another plugin took it).
-bool IsCall(uintptr_t at, uintptr_t want) {
+// Where the call at `at` (E8 rel32) goes; 0 if it isn't a call.
+uintptr_t CallTarget(uintptr_t at) {
   const auto* p = reinterpret_cast<const uint8_t*>(at);
   int32_t rel;
   std::memcpy(&rel, p + 1, 4);
-  return p[0] == 0xE8 && at + 5 + uintptr_t(rel) == want;
+  return p[0] == 0xE8 ? at + 5 + uintptr_t(rel) : 0;
 }
 void Redirect(uintptr_t at, void* to) {
   DWORD old;
@@ -493,15 +723,25 @@ void Redirect(uintptr_t at, void* to) {
   FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(at), 5);
 }
 
+// The 1.0 US game (its CClouds::Render where NightSky expects it), then each
+// call taken, on to where it went before (the game's own, or another
+// plugin's: a clouds mod's CClouds::Render, drawn after the stars).
 void Install() {
+  const auto* code = reinterpret_cast<const uint8_t*>(0x00713950);
+  if (code[0] != 0x83 && code[0] != 0xE9) return;  // (not the game NightSky knows: nothing done)
   for (uintptr_t at : kCloudsCalls)
-    if (!IsCall(at, 0x00713950)) return;  // (another game version: nothing done)
-  if (!IsCall(kMoonCall, 0x0070CE30)) return;
+    if (!CallTarget(at)) return;
+  if (!CallTarget(kMoonCall)) return;
   for (uintptr_t at : kStarCalls)
-    if (!IsCall(at, 0x0070CE30)) return;
+    if (!CallTarget(at)) return;
+  CloudsRender = reinterpret_cast<void(__cdecl*)()>(CallTarget(kCloudsCalls[0]));
   for (uintptr_t at : kCloudsCalls) Redirect(at, reinterpret_cast<void*>(&CloudsRenderHook));
+  g_moon_next = reinterpret_cast<CalcScreenCoorsFn>(CallTarget(kMoonCall));
   Redirect(kMoonCall, reinterpret_cast<void*>(&MoonCoorsHook));
-  for (uintptr_t at : kStarCalls) Redirect(at, reinterpret_cast<void*>(&StarCoorsHook));
+  g_star_next[0] = reinterpret_cast<CalcScreenCoorsFn>(CallTarget(kStarCalls[0]));
+  g_star_next[1] = reinterpret_cast<CalcScreenCoorsFn>(CallTarget(kStarCalls[1]));
+  Redirect(kStarCalls[0], reinterpret_cast<void*>(&StarCoorsHook<0>));
+  Redirect(kStarCalls[1], reinterpret_cast<void*>(&StarCoorsHook<1>));
 }
 
 }  // namespace

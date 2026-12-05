@@ -7,8 +7,8 @@ and date.
 The game draws twelve stars, always in the same places, and a moon that hangs
 low in the south. NightSky replaces them with:
 
-- **The stars you would see:** the 2,887 stars of magnitude 5.5 or brighter,
-  from the Yale Bright Star Catalogue. Each is where it is, as bright as it
+- **The stars you would see:** every star the eye can see, from the Yale
+  Bright Star Catalogue. Each is where it is, as bright as it
   is and its own colour. They turn across the sky through the night, fade
   near the horizon and twinkle.
 - **The planets:** Mercury, Venus, Mars, Jupiter and Saturn, where they were
@@ -16,9 +16,31 @@ low in the south. NightSky replaces them with:
 - **The Milky Way:** where the sky is dark enough (the desert, the country),
   lying across the sky as it does, brightest towards Sagittarius, with the
   dark rift through Aquila and Cygnus.
-- **City lights:** fewer stars in Los Santos than out in the desert, and no
-  Milky Way in town.
 - **The moon:** where it is, rising and setting as it does, in its real phase.
+  In a lunar eclipse on its real dates it goes dark (9 December 1992, total
+  over the Americas).
+- **Meteors:** one now and then, and the year's showers on their nights,
+  streaming from their radiants: the Quadrantids, Lyrids, Eta Aquariids,
+  Perseids, Orionids, Leonids and Geminids.
+
+What you see depends on where you are and what you've just seen, as in real
+life:
+
+- **Light pollution:** the cities' cores (downtown Los Santos, the Strip,
+  central San Fierro), their suburbs and airports, and the towns (Palomino
+  Creek, Montgomery, Fort Carson, Bayside and the rest) each light the sky.
+  Over them the faint stars and the Milky Way are gone. From afar their glow
+  sits low on the horizon in their direction, so out in the desert the sky
+  is dark overhead and Las Venturas glows to the north-east.
+- **Height:** there's less air and haze above you the higher you are. From
+  Mount Chiliad's top, a tower's roof or a plane at night you see more and
+  fainter stars, down to magnitude 6.5: 8,404 of them, and a brighter Milky
+  Way.
+- **The moon:** a bright moon up washes out the faint stars and the Milky
+  Way. Moonless nights are the darkest.
+- **Your eyes:** out of a lit room or a city, the faint stars come out over a
+  minute or so, as eyes adapt to the dark. Bright lights take that away
+  again in seconds.
 
 ## Where and when
 
@@ -42,7 +64,10 @@ low in the south. NightSky replaces them with:
 | Key | |
 |---|---|
 | `Stars`, `Planets`, `MilkyWay`, `Moon` | 1 on, 0 off |
-| `CityLights` | 1: fewer stars under the cities' lights |
+| `CityLights` | 1: the places' lights wash the sky out over them and glow on the horizon |
+| `EyeAdaptation` | 1: the faint stars come out as your eyes get used to the dark |
+| `Moonlight` | 1: a bright moon washes out the faint stars |
+| `Meteors` | 1: meteors, and the showers on their nights |
 | `Date` | `Story` (1992 on, as the game's days pass), `Today` (your computer's date) or `Fixed` (`Year`, `Month`, `Day`) |
 | `Brightness` | How bright the stars are drawn, 0.1 to 4 |
 
@@ -76,6 +101,13 @@ the calls placing the moon and the game's own stars.
   moment it's drawn, the game's clock and day are set to give its brightness
   and phase.
 - **The game's own stars:** left out.
+
+## With other mods
+
+A clouds or sky mod that takes the same calls as NightSky keeps working:
+NightSky draws the stars, then hands over to it, so its clouds pass in front
+of the stars. NightSky also dims the stars with the game's own cloud cover
+and fog.
 
 ## Credits
 

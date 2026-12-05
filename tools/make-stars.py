@@ -2,16 +2,16 @@
 """src/stars.inc, NightSky's stars, from the Yale Bright
 Star Catalogue, 5th revised edition (Hoffleit and Warren, 1991; public
 domain: http://tdc-www.harvard.edu/catalogs/bsc5.html, its bsc5.dat): every
-star of magnitude 5.5 or brighter, as many as the eye sees on a dark night,
-by its J2000 place, its visual magnitude and its colour (B-V; 0.6 where the
-catalogue has none), brightest first.
+star of magnitude 6.5 or brighter, every one the eye can see from a dark,
+high place, by its J2000 place, its visual magnitude and its colour (B-V;
+0.6 where the catalogue has none), brightest first.
 
     tools/make-stars.py bsc5.dat > src/stars.inc
 """
 import math
 import sys
 
-LIMIT = 5.5
+LIMIT = 6.5
 
 
 def main(path):
