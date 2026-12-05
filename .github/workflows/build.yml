@@ -28,6 +28,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ startsWith(github.ref_name, 'v0.') }}  # (v0.x: not yet tried in the game)
           files: |
             build/Release/NightSky.asi
             NightSky.ini
