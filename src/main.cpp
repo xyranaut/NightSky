@@ -93,9 +93,13 @@ using RenderSpriteFn = void(__cdecl*)(float, float, float, float, float, uint8_t
 const auto RenderBufferedOneXLUSprite = reinterpret_cast<RenderSpriteFn>(0x0070E4A0);
 const auto FlushSpriteBuffer = reinterpret_cast<void(__cdecl*)()>(0x0070CF20);
 const auto InitSpriteBuffer = reinterpret_cast<void(__cdecl*)()>(0x0070CFB0);
-// What the calls NightSky takes went to before it (the game's, or another
-// plugin's that took them first: a clouds mod), called on from NightSky's.
-void(__cdecl* CloudsRender)() = reinterpret_cast<void(__cdecl*)()>(0x00713950);
+// What each call NightSky takes went to before it (the game's, or another
+// plugin's that took it first: a clouds mod), called on from NightSky's;
+// each call's own, as another plugin may have taken one and not the other.
+using RenderFn = void(__cdecl*)();
+RenderFn g_clouds_next[2] = {reinterpret_cast<RenderFn>(0x00713950), reinterpret_cast<RenderFn>(0x00713950)};
+int g_clouds_call = 1;  // the call being run (0 the mirror's, 1 the scene's)
+void CloudsRender() { g_clouds_next[g_clouds_call](); }
 
 // The calls NightSky takes: CClouds::Render's (two: the scene and its
 // mirror), and in it CalcScreenCoors for the moon and for the game's stars.
@@ -686,6 +690,13 @@ void __cdecl CloudsRenderHook() {
   if (g_cloud_set) g_cloud = g_was_cloud, g_cloud_set = false;
 }
 
+// Each call's way in: which one it is, then NightSky's.
+template <int I>
+void __cdecl CloudsRenderAt() {
+  g_clouds_call = I;
+  CloudsRenderHook();
+}
+
 // The moon's CalcScreenCoors: the moon's place (and the clock back, the
 // brightness taken; the day stays until its phase is drawn).
 bool __cdecl MoonCoorsHook(const RwV3d* in, RwV3d* out, float* w, float* h, bool far_check, bool near_check) {
@@ -734,8 +745,9 @@ void Install() {
   if (!CallTarget(kMoonCall)) return;
   for (uintptr_t at : kStarCalls)
     if (!CallTarget(at)) return;
-  CloudsRender = reinterpret_cast<void(__cdecl*)()>(CallTarget(kCloudsCalls[0]));
-  for (uintptr_t at : kCloudsCalls) Redirect(at, reinterpret_cast<void*>(&CloudsRenderHook));
+  for (int i = 0; i < 2; i++) g_clouds_next[i] = reinterpret_cast<RenderFn>(CallTarget(kCloudsCalls[i]));
+  Redirect(kCloudsCalls[0], reinterpret_cast<void*>(&CloudsRenderAt<0>));
+  Redirect(kCloudsCalls[1], reinterpret_cast<void*>(&CloudsRenderAt<1>));
   g_moon_next = reinterpret_cast<CalcScreenCoorsFn>(CallTarget(kMoonCall));
   Redirect(kMoonCall, reinterpret_cast<void*>(&MoonCoorsHook));
   g_star_next[0] = reinterpret_cast<CalcScreenCoorsFn>(CallTarget(kStarCalls[0]));
