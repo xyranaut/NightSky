@@ -107,13 +107,41 @@ constexpr uintptr_t kCloudsCalls[] = {0x0053DCA2, 0x0053DFA0};
 constexpr uintptr_t kMoonCall = 0x00713ABB;
 constexpr uintptr_t kStarCalls[] = {0x00713E81, 0x00713FB9};
 
-enum : int { kRaster = 1, kZWrite = 6, kZTest = 8, kSrcBlend = 10, kDestBlend = 11, kVertexAlpha = 12 };
-constexpr int kBlendOne = 2;
+enum : int {
+  kRaster = 1, kAddressU = 3, kAddressV = 4, kZTest = 6, kZWrite = 8, kFilter = 9, kSrcBlend = 10, kDestBlend = 11,
+  kVertexAlpha = 12, kFog = 14, kCull = 20,
+};
+constexpr int kBlendOne = 2, kAddressWrap = 1, kAddressClamp = 3, kFilterLinearMipLinear = 6, kCullNone = 1;
 
 void RenderState(int state, uintptr_t value) {
   using Fn = int(__cdecl*)(int, uintptr_t);
   reinterpret_cast<Fn>(*reinterpret_cast<uintptr_t*>(g_rw_engine + 0x20))(state, value);
 }
+uintptr_t GetRenderState(int state) {
+  using Fn = int(__cdecl*)(int, uintptr_t*);
+  uintptr_t v = 0;
+  reinterpret_cast<Fn>(*reinterpret_cast<uintptr_t*>(g_rw_engine + 0x24))(state, &v);
+  return v;
+}
+
+// HD Sky's textures (NightSky.txd, beside the plugin) through the game's
+// RenderWare, and its immediate-mode triangles.
+struct RwTexture;  // (its raster first)
+const auto StreamOpen = reinterpret_cast<void*(__cdecl*)(int, int, const void*)>(0x007ECEF0);
+const auto StreamClose = reinterpret_cast<int(__cdecl*)(void*, void*)>(0x007ECE20);
+const auto StreamFindChunk = reinterpret_cast<int(__cdecl*)(void*, uint32_t, uint32_t*, uint32_t*)>(0x007ED2D0);
+const auto TexDictionaryStreamRead = reinterpret_cast<void*(__cdecl*)(void*)>(0x00804C30);
+const auto TexDictionaryFindNamedTexture = reinterpret_cast<RwTexture*(__cdecl*)(void*, const char*)>(0x007F39F0);
+const auto Im3DTransform = reinterpret_cast<void*(__cdecl*)(void*, uint32_t, void*, uint32_t)>(0x007EF450);
+const auto Im3DRenderIndexed = reinterpret_cast<int(__cdecl*)(int, uint16_t*, int)>(0x007EF550);
+const auto Im3DEnd = reinterpret_cast<int(__cdecl*)()>(0x007EF520);
+constexpr uint32_t kIm3DFlags = 1 | 8 | 16;  // rwIM3D_VERTEXUV | VERTEXXYZ | VERTEXRGBA
+constexpr int kTriList = 3;
+struct Im3DVertex {  // RxObjSpace3DVertex (D3D9)
+  float x, y, z, nx, ny, nz;
+  uint32_t colour;  // ARGB
+  float u, v;
+};
 
 // ---- settings (NightSky.ini, beside the plugin)
 
@@ -121,11 +149,13 @@ enum class DateMode { Story, Today, Fixed };
 struct Settings {
   bool stars = true, planets = true, galaxy = true, moon = true, city_lights = true;
   bool adaptation = true, meteors = true, moonlight = true;
+  bool hd = true;  // Style: HD (NASA's Milky Way, sharp stars) or SA (the game's own sprites)
   DateMode date = DateMode::Story;
   int year = 1992, month = 1, day = 1;  // Fixed's date; Story's start
   float brightness = 1.0f;
 } g_set;
 bool g_multiplayer = false;
+char g_txd_path[MAX_PATH];  // NightSky.txd, beside the plugin (HD)
 
 void ReadSettings(HMODULE self) {
   char path[MAX_PATH];
@@ -146,6 +176,10 @@ void ReadSettings(HMODULE self) {
   g_set.year = GetPrivateProfileIntA("NightSky", "Year", 1992, path);
   g_set.month = std::clamp<int>(GetPrivateProfileIntA("NightSky", "Month", 1, path), 1, 12);
   g_set.day = std::clamp<int>(GetPrivateProfileIntA("NightSky", "Day", 1, path), 1, 31);
+  GetPrivateProfileStringA("NightSky", "Style", "HD", text, sizeof text, path);
+  g_set.hd = _stricmp(text, "SA") != 0;
+  std::memcpy(g_txd_path, path, sizeof g_txd_path);
+  if (char* dot = std::strrchr(g_txd_path, '.')) std::memcpy(dot, ".txd", 5);
   GetPrivateProfileStringA("NightSky", "Brightness", "1.0", text, sizeof text, path);
   g_set.brightness = std::clamp(float(std::atof(text)), 0.1f, 4.0f);
   // SA-MP and open.mp: the server sets the clock, and the date is today's.
@@ -379,6 +413,8 @@ struct Moment {
   float secs;     // for the twinkle
   Frame frame;
   double jd;
+  bool hd;        // HD Sky's sharp stars and Milky Way
+  float galaxy_gain;  // a camera's exposure: the Milky Way brighter
 };
 
 // One light, if it's up, in sight and bright enough.
@@ -396,7 +432,7 @@ void Draw(const Moment& m, const Light& l, float mag, float scale) {
   }
   const float limit = m.limit - 6.5f * (1 - m.night);  // (only the brightest in twilight)
   if (seen > limit) return;
-  float v = std::clamp(1.25f - 0.19f * seen, 0.18f, 1.0f) * Smooth(limit, limit - 0.8f, seen);
+  float v = std::clamp(1.25f - 0.19f * seen, m.hd ? 0.32f : 0.18f, 1.0f) * Smooth(limit, limit - 0.8f, seen);
   if (l.freq > 0) {
     const float k = 0.15f + 0.3f * Clamp01(airmass / 6);
     v *= 1 - k * (0.5f + 0.5f * std::sin(m.secs * l.freq + l.phase));
@@ -404,12 +440,102 @@ void Draw(const Moment& m, const Light& l, float mag, float scale) {
   v *= 255 * scale * m.clear * g_set.brightness * Smooth(0.0f, 0.04f, d[2]);
   if (v < 3) return;
   v = std::min(v, 255.0f);
-  const float size = std::clamp(0.95f - 0.12f * mag, 0.3f, 1.3f) * l.size;
+  // (HD's sprite is a sharp point in a faint halo: smaller, the brighter
+  // ones a little bigger)
+  const float size = m.hd && l.size == 1 ? std::clamp(2.0f - 0.22f * mag, 0.75f, 2.4f)
+                                         : std::clamp(0.95f - 0.12f * mag, 0.3f, 1.3f) * l.size;
   RwV3d in = {m.cam[0] + d[0] * kDistance, m.cam[1] + d[1] * kDistance, m.cam[2] + d[2] * kDistance}, out;
   float w, h;
   if (!CalcScreenCoors(&in, &out, &w, &h, false, true)) return;
   RenderBufferedOneXLUSprite(out.x, out.y, out.z, w * size, h * size, uint8_t(v * l.r), uint8_t(v * l.g),
                              uint8_t(v * l.b), 255, 1 / out.z, 255);
+}
+
+// HD Sky's textures, read once: "milkyway" (NASA's Deep Star Maps 2020
+// Milky Way, in J2000 right ascension and declination) and "star".
+void* g_milkyway = nullptr;
+void* g_hd_star = nullptr;
+bool LoadHd() {
+  static int state = 0;  // 0 not tried, 1 read, 2 not there
+  if (state) return state == 1;
+  state = 2;
+  void* stream = StreamOpen(2, 1, g_txd_path);  // rwSTREAMFILENAME, rwSTREAMREAD
+  if (!stream) return false;
+  void* txd = StreamFindChunk(stream, 0x16, nullptr, nullptr) ? TexDictionaryStreamRead(stream) : nullptr;
+  StreamClose(stream, nullptr);
+  if (!txd) return false;
+  RwTexture* mw = TexDictionaryFindNamedTexture(txd, "milkyway");
+  RwTexture* star = TexDictionaryFindNamedTexture(txd, "star");
+  if (!mw || !star) return false;
+  g_milkyway = *reinterpret_cast<void**>(mw);
+  g_hd_star = *reinterpret_cast<void**>(star);
+  state = 1;
+  return true;
+}
+
+// The Milky Way (HD): the map on a sphere round the camera, turned with the
+// sky, before the stars; as bright as the sky is dark (`level`), dimmer
+// towards the horizon (the air) and a town's glow low that way.
+void DrawMilkyWay(const Moment& m, float level) {
+  constexpr int kU = 64, kV = 32, kRows = 8;  // (a band of rows at a time)
+  static std::vector<Vec3> dirs;               // each vertex's direction, of the date
+  static double dirs_for = -1;
+  if (dirs.empty() || std::fabs(m.jd - dirs_for) > 30) {
+    double pm[3][3];
+    Precession(m.jd, pm);
+    dirs.resize((kV + 1) * (kU + 1));
+    for (int j = 0; j <= kV; j++)
+      for (int i = 0; i <= kU; i++)  // (the map: right ascension 12h at its left edge, increasing leftwards)
+        dirs[j * (kU + 1) + i] = Apply(pm, FromRaDec((180.0 - 360.0 * i / kU) * kDeg, (90.0 - 180.0 * j / kV) * kDeg));
+    dirs_for = m.jd;
+  }
+  static std::vector<uint16_t> idx;
+  if (idx.empty())
+    for (int j = 0; j < kRows; j++)
+      for (int i = 0; i < kU; i++) {
+        const uint16_t a = uint16_t(j * (kU + 1) + i), b = uint16_t(a + 1), c = uint16_t(a + kU + 1),
+                       d = uint16_t(c + 1);
+        idx.insert(idx.end(), {a, c, b, b, c, d});
+      }
+  const uintptr_t was[] = {GetRenderState(kAddressU), GetRenderState(kAddressV), GetRenderState(kFilter),
+                           GetRenderState(kFog), GetRenderState(kCull)};
+  RenderState(kRaster, reinterpret_cast<uintptr_t>(g_milkyway));
+  RenderState(kAddressU, kAddressWrap);
+  RenderState(kAddressV, kAddressClamp);
+  RenderState(kFilter, kFilterLinearMipLinear);
+  RenderState(kFog, 0);
+  RenderState(kCull, kCullNone);
+  std::vector<Im3DVertex> v((kRows + 1) * (kU + 1));
+  for (int j0 = 0; j0 < kV; j0 += kRows) {
+    for (int j = 0; j <= kRows; j++)
+      for (int i = 0; i <= kU; i++) {
+        const Vec3& e = dirs[(j0 + j) * (kU + 1) + i];
+        Light l;
+        l.x = float(e.x), l.y = float(e.y), l.z = float(e.z);
+        const float d[3] = {m.frame.To(l, 0), m.frame.To(l, 1), m.frame.To(l, 2)};
+        float dim = m.extinction * (std::min(1 / (std::max(d[2], 0.0f) + 0.025f), 12.0f) - 1);
+        if (const float dome = d[0] * m.dome[0] + d[1] * m.dome[1]; dome > 0) {
+          const float low = 1 - std::max(d[2], 0.0f);
+          dim += 2.2f * dome * low * low / (std::sqrt(d[0] * d[0] + d[1] * d[1]) + 0.01f);
+        }
+        const float k = level * Smooth(-0.02f, 0.2f, d[2]) * std::pow(10.0f, -0.4f * dim);
+        const uint32_t c = uint32_t(std::clamp(k * 255, 0.0f, 255.0f));
+        Im3DVertex& x = v[j * (kU + 1) + i];
+        x = {};
+        x.x = m.cam[0] + d[0] * kDistance, x.y = m.cam[1] + d[1] * kDistance, x.z = m.cam[2] + d[2] * kDistance;
+        x.colour = 0xFF000000u | c << 16 | c << 8 | c;
+        x.u = float(i) / kU, x.v = float(j0 + j) / kV;
+      }
+    if (Im3DTransform(v.data(), uint32_t(v.size()), nullptr, kIm3DFlags)) {
+      Im3DRenderIndexed(kTriList, idx.data(), int(idx.size()));
+      Im3DEnd();
+    }
+  }
+  RenderState(kAddressU, was[0]);
+  RenderState(kAddressV, was[1]);
+  RenderState(kFilter, was[2]);
+  RenderState(kFog, was[3]);
+  RenderState(kCull, was[4]);
 }
 
 void DrawSky(const Moment& m) {
@@ -418,15 +544,16 @@ void DrawSky(const Moment& m) {
   RenderState(kVertexAlpha, 1);
   RenderState(kSrcBlend, kBlendOne);
   RenderState(kDestBlend, kBlendOne);
-  RenderState(kRaster, reinterpret_cast<uintptr_t>(*g_star_texture));
+  // The galaxy, where the sky is dark enough, before the stars: HD's
+  // NASA map, or SA's soft glows.
+  const float galaxy = Smooth(4.4f, 5.4f, m.limit) * (0.8f + 0.4f * Smooth(5.5f, 6.5f, m.limit)) * m.night;
+  if (m.hd && g_set.galaxy && galaxy > 0.02f)
+    DrawMilkyWay(m, 0.5f * galaxy * m.galaxy_gain * m.clear * g_set.brightness);
+  RenderState(kRaster, reinterpret_cast<uintptr_t>(m.hd ? g_hd_star : *g_star_texture));
   g_sprite_flag = 0;
   InitSpriteBuffer();
-  // The galaxy, where the sky is dark enough, before the stars.
-  if (g_set.galaxy) {
-    const float seen = Smooth(4.4f, 5.4f, m.limit) * (0.8f + 0.4f * Smooth(5.5f, 6.5f, m.limit)) * m.night;
-    if (seen > 0.02f)
-      for (const Light& g : g_glow) Draw(m, g, 2.5f, 0.11f * seen * g.phase);
-  }
+  if (!m.hd && g_set.galaxy && galaxy > 0.02f)
+    for (const Light& g : g_glow) Draw(m, g, 2.5f, 0.11f * galaxy * g.phase);
   if (g_set.stars) {
     const float faintest = m.limit - 6.5f * (1 - m.night);
     for (const Light& s : g_stars) {
@@ -625,16 +752,29 @@ void Meteors(const Moment& m, float dt) {
   }
 }
 
+// ---- a camera's exposure (Enhanced Photo Camera, or another camera mod)
+
+// How many magnitudes fainter than the eye a camera reaches (its exposure,
+// film and lens against the eye's), said each frame while it's aimed: the
+// sky drawn as the film sees it, the eye's adaptation aside.
+float g_photo_mag = 0;
+uint32_t g_photo_ms = 0;
+bool PhotoNow() { return g_photo_ms && g_time_ms - g_photo_ms < 250; }
+
 // ---- the eyes: dark adaptation
 
 float g_adapt = 0;          // 0 light-adapted .. 1 adapted to the dark
 uint32_t g_last_ms = 0;
 
-// Over about a minute in the dark the faint stars come out; lights (a city's,
-// a lit room's) take it away again in a few seconds.
+// Eyes used to the light see only the brightest stars, about three
+// magnitudes short of eyes used to the dark. Looking up at a dark sky they
+// get used to it over a minute or so, the faint stars coming out, most
+// where it's darkest or high up; looking down at lit streets, or a city's
+// glow overhead, keeps them from it, and lights take it away in seconds.
 void Adapt(const Moment& m, float over, float dt) {
-  const float target = g_set.adaptation ? m.night * (1 - 0.8f * std::min(over, 1.0f)) : 1;
-  const float tau = target > g_adapt ? 40.0f : 3.0f;
+  const float up = Smooth(-0.05f, 0.45f, m.fwd[2]);  // (the camera looking up at the sky)
+  const float target = g_set.adaptation ? m.night * (1 - 0.8f * std::min(over, 1.0f)) * (0.3f + 0.7f * up) : 1;
+  const float tau = target > g_adapt ? 25.0f : 3.0f;
   g_adapt += (target - g_adapt) * std::min(1.0f, dt / tau);
 }
 
@@ -649,6 +789,7 @@ void __cdecl CloudsRenderHook() {
   if (!made) MakeSky(), made = true;
   Moment m;
   Camera(m.cam, m.fwd);
+  m.hd = g_set.hd && LoadHd();
   const float minutes = float(g_hours) * 60 + float(g_minutes) + float(g_seconds) / 60;
   // Night as the game's sky has it: dark from about 21:00 to 05:00, twilight
   // either side.
@@ -662,7 +803,14 @@ void __cdecl CloudsRenderHook() {
   m.limit = Limit(m.cam[2], glow) - 3 * (1 - m.clear);
   m.extinction = Extinction(m.cam[2]);
   Adapt(m, glow.over, dt);
-  if (g_set.adaptation) m.limit -= 1.3f * (1 - g_adapt);
+  float galaxy_gain = 1;
+  if (PhotoNow()) {
+    m.limit += g_photo_mag;  // (the film, not the eye: no adaptation)
+    galaxy_gain = 1 + 0.05f * std::clamp(g_photo_mag, 0.0f, 6.0f);
+  } else if (g_set.adaptation) {
+    m.limit -= 3.0f * (1 - g_adapt);
+  }
+  m.galaxy_gain = galaxy_gain;
   m.secs = float(g_time_ms % 600000u) / 1000;
   m.jd = Now(minutes);
   double lat, lon;
@@ -757,6 +905,13 @@ void Install() {
 }
 
 }  // namespace
+
+// For a camera mod: how many magnitudes fainter than the eye its exposure
+// reaches (negative: brighter only), this frame and the next.
+extern "C" __declspec(dllexport) void __cdecl NightSky_Photo(float extra_magnitudes) {
+  g_photo_mag = std::clamp(extra_magnitudes, -6.0f, 10.0f);
+  g_photo_ms = g_time_ms ? g_time_ms : 1;
+}
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {

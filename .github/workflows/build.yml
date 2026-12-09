@@ -15,20 +15,24 @@ jobs:
         run: |
           cmake -S . -B build -A Win32
           cmake --build build --config Release
-      - name: Package
+      - name: Package (two looks: HD Sky with its textures, SA Sky the game's own)
         shell: bash
         run: |
-          mkdir -p out/NightSky
-          cp build/Release/NightSky.asi NightSky.ini README.md LICENSE out/NightSky/
+          mkdir -p out/HD out/SA
+          cp build/Release/NightSky.asi NightSky.ini NightSky.txd README.md LICENSE out/HD/
+          cp build/Release/NightSky.asi README.md LICENSE out/SA/
+          sed 's/^Style=HD/Style=SA/' NightSky.ini > out/SA/NightSky.ini
+          grep -q '^Style=SA' out/SA/NightSky.ini
+          (cd out/HD && 7z a -tzip ../NightSky-HD-Sky.zip .) && (cd out/SA && 7z a -tzip ../NightSky-SA-Sky.zip .)
       - uses: actions/upload-artifact@v4
         with:
           name: NightSky
-          path: out/NightSky
+          path: out/*.zip
       - name: Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ startsWith(github.ref_name, 'v0.') }}  # (v0.x: not yet tried in the game)
           files: |
-            build/Release/NightSky.asi
-            NightSky.ini
+            out/NightSky-HD-Sky.zip
+            out/NightSky-SA-Sky.zip
