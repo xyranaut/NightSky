@@ -42,6 +42,19 @@ life:
   minute or so, as eyes adapt to the dark. Bright lights take that away
   again in seconds.
 
+## In the game
+
+Clear nights around the map, from MacAndreas on a Mac, with the HUD hidden.
+The sky's colour is the game's own; the stars, the planets and the Milky
+Way are NightSky's.
+
+| | |
+|---|---|
+| ![The desert at Verdant Meadows](screenshots/desert.jpg)<br>**The desert** at Verdant Meadows, looking north-east towards Las Venturas | ![The desert, straight up](screenshots/desert-overhead.jpg)<br>**The desert, straight up:** far from the towns, the faint stars are out |
+| ![Mount Chiliad's top, straight up](screenshots/chiliad-overhead.jpg)<br>**Mount Chiliad's top, straight up:** the Milky Way, with more and fainter stars for the height | ![Mount Chiliad's top](screenshots/chiliad.jpg)<br>**Mount Chiliad's top,** looking north-west |
+| ![Out at sea](screenshots/sea.jpg)<br>**Out at sea** south of Los Santos: the Milky Way over the water | ![Montgomery](screenshots/montgomery.jpg)<br>**Montgomery,** a country town: more stars than in the cities, fewer than in the desert |
+| ![Grove Street](screenshots/grove-street.jpg)<br>**Grove Street, Los Santos:** only a few bright stars through the city's lights | ![The Strip](screenshots/the-strip.jpg)<br>**The Strip, Las Venturas:** its lights wash out every star |
+
 ## Where and when
 
 - **Where:** the map is laid over California and Nevada, with Los Santos on
