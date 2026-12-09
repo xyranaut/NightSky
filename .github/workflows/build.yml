@@ -15,7 +15,7 @@ jobs:
         run: |
           cmake -S . -B build -A Win32
           cmake --build build --config Release
-      - name: Package (two looks: HD Sky with its textures, SA Sky the game's own)
+      - name: Package (the two looks, HD Sky with its textures and SA Sky)
         shell: bash
         run: |
           mkdir -p out/HD out/SA
