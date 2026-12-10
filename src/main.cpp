@@ -174,6 +174,7 @@ struct Settings {
   float meteor_test = 0;   // [Test] Meteors: so many a minute, whatever the night (pictures)
   bool debug = false;      // [Test] Debug: the eclipse's sums in the log every 2 s
   bool eclipse_eyes = true;  // staring at a solar eclipse hurts the eyes (single player)
+  bool eclipse_notice = true;  // a day with an eclipse: a brief help box saying when, kept in the Brief (single player)
   bool moon_shadows = true;  // at night the shadows the moon casts
   DateMode date = DateMode::Story;
   int year = 1992, month = 1, day = 1;  // Fixed's date; Story's start
@@ -207,6 +208,7 @@ void ReadSettings(HMODULE self) {
   if (char* dot = std::strrchr(g_txd_path, '.')) std::memcpy(dot, ".txd", 5);
   g_set.moon_shadows = on("MoonShadows", true);
   g_set.eclipse_eyes = on("EclipseEyes", true);
+  g_set.eclipse_notice = on("EclipseNotice", true);
   GetPrivateProfileStringA("Test", "Meteors", "0", text, sizeof text, path);
   g_set.meteor_test = std::clamp(float(std::atof(text)), 0.0f, 600.0f);
   g_set.debug = GetPrivateProfileIntA("Test", "Debug", 0, path) != 0;
@@ -683,6 +685,7 @@ struct MoonNow {
   double age, eclipse;
   double umbra, penumbra;  // the earth's shadow's radii where it is, degrees
 };
+void EclipseNotice(double lat, double lon, float minutes);  // (below, after the eyes)
 MoonNow MoonAt(const Moment& m) {
   MoonNow n;
   Vec3 dir;
@@ -1327,6 +1330,7 @@ void __cdecl CloudsRenderHook() {
   Where(m.cam[0], m.cam[1], &lat, &lon);
   m.frame = Local(lat, SiderealDegrees(m.jd, lon));
   Precess(m.jd);
+  EclipseNotice(lat, lon, minutes);
   const MoonNow moon = MoonAt(m);
   // A bright moon up washes out the faint stars and the Milky Way: all over
   // (a full moon high: about the fourth magnitude at best), and more round it.
@@ -1583,6 +1587,113 @@ void DrawGlare(uint32_t now) {
   FlushSpriteBuffer();
 }
 }  // namespace eyes
+
+// ---- an eclipse today: a brief help box ------------------------------------------
+// Once a game day: the day looked through every 4 minutes from where you are
+// (the same moon and sun as the sky's): a solar eclipse while the sun is up,
+// the moon over it (its greatest cover); a lunar one while the moon is up, in
+// the earth's shadow (its greatest umbral magnitude; a penumbral one only when
+// deep enough to see). When one is still to come (or under way), the game's
+// help box says so at the top left, briefly, once a day, as play allows; the
+// pause menu's Brief keeps it.
+// CHud::SetHelpMessage 00588BE0 (cdecl text, quick, permanent, add to brief).
+// The Brief (CMessages::AddToPreviousBriefArray 0069DD50) keeps the text's
+// pointer, not a copy, on each of its 20 lines: a buffer of its own for each.
+using HelpFn = void(__cdecl*)(const char*, bool, bool, bool);
+const auto SetHelpMessage = reinterpret_cast<HelpFn>(0x00588BE0);
+
+struct DayEclipse {
+  int solar_at = -1, lunar_at = -1;  // minutes of the greatest phase (-1 none)
+  float solar_cover = 0, solar_ratio = 1, solar_d = 9;
+  double lunar_umbral = -9, lunar_penumbral = -9;
+};
+
+DayEclipse ScanDay(double lat, double lon) {
+  DayEclipse e;
+  for (int t = 0; t < 1440; t += 4) {
+    Moment mm{};
+    mm.jd = Now(float(t));
+    mm.frame = Local(lat, SiderealDegrees(mm.jd, lon));
+    const MoonNow moon = MoonAt(mm);
+    const Vec3 sv = Sun(mm.jd);
+    Light sl;
+    sl.x = float(sv.x), sl.y = float(sv.y), sl.z = float(sv.z);
+    const float sun[3] = {mm.frame.To(sl, 0), mm.frame.To(sl, 1), mm.frame.To(sl, 2)};
+    if (sun[2] > -0.01f) {
+      const SolarNow so = SolarAt(mm, moon, sun);
+      if (so.on && so.cover > e.solar_cover) {
+        e.solar_cover = so.cover, e.solar_at = t, e.solar_ratio = so.ratio;
+        e.solar_d = std::sqrt(so.x * so.x + so.y * so.y);
+      }
+    }
+    if (moon.d[2] > 0) {
+      // The moon's middle from the shadow's axis (opposite the sun, from the
+      // earth's middle), against the shadow's radii, in the moon's diameters.
+      const float anti[3] = {-sun[0], -sun[1], -sun[2]};
+      const double sep = std::acos(std::clamp(double(Dot(moon.geo, anti)), -1.0, 1.0)) / kDeg;
+      const double r = MoonRadiusDeg(MoonDistanceKm(mm.jd));
+      const double umbral = (moon.umbra + r - sep) / (2 * r), penumbral = (moon.penumbra + r - sep) / (2 * r);
+      if (umbral > e.lunar_umbral) e.lunar_umbral = umbral, e.lunar_at = umbral > 0 ? t : e.lunar_at;
+      if (penumbral > e.lunar_penumbral) {
+        e.lunar_penumbral = penumbral;
+        if (e.lunar_umbral <= 0 && penumbral > 0) e.lunar_at = t;
+      }
+    }
+  }
+  return e;
+}
+
+bool NoticeQuiet() {  // (not while the game holds the screen)
+  using eyes::At;
+  return At<uint8_t>(0x00B7CB49) || At<uint8_t>(0x00B7CB48) || At<uint8_t>(0x00BA67A4) ||  // paused, menu
+         At<uint8_t>(0x00B5F851) || At<uint8_t>(0x00B5F852) || At<uint8_t>(0x00B6F065) ||  // cutscene, widescreen
+         At<uint8_t>(0x00B6F079) || At<float>(0x00B6FC24) > 0 ||                           // fading
+         At<uint8_t>(0x00A43088) == 1 || At<int32_t>(0x00B7CE74) != 0;                     // replay, not playing
+}
+
+void EclipseNotice(double lat, double lon, float minutes) {
+  if (!g_set.eclipse_notice || !g_set.moon || g_multiplayer) return;
+  static int64_t day = INT64_MIN, shown = INT64_MIN;
+  static DayEclipse e;
+  const int64_t today = int64_t(std::llround(Now(0) * 24));  // (the date, as Now gives it)
+  if (today != day) {
+    day = today;
+    e = ScanDay(lat, lon);
+  }
+  if (shown == today || NoticeQuiet()) return;
+  static char texts[20][200];
+  static int next = 0;
+  char* text = texts[next];
+  constexpr size_t kText = sizeof texts[0];
+  auto clock = [](int t, char* out) { std::snprintf(out, 8, "%02d:%02d", t / 60, t % 60); };
+  char at[8];
+  const bool solar = e.solar_at >= 0 && e.solar_cover > 0.01f && float(e.solar_at) > minutes - 60;
+  const bool lunar = e.lunar_at >= 0 && (e.lunar_umbral > 0 || e.lunar_penumbral > 0.6) && float(e.lunar_at) > minutes - 60;
+  if (solar && (!lunar || e.solar_at <= e.lunar_at)) {
+    clock(e.solar_at, at);
+    const char* kind = e.solar_ratio < 1 && e.solar_d + e.solar_ratio <= 1 ? "an annular"
+                       : e.solar_cover >= 0.999f                           ? "a total"
+                                                                           : "a partial";
+    std::snprintf(text, kText, "Today at %s: %s solar eclipse, %d%% of the sun covered. Don't stare at it.", at,
+                  kind, int(std::lround(e.solar_cover * 100)));
+  } else if (lunar) {
+    clock(e.lunar_at, at);
+    const char* when = e.lunar_at >= 18 * 60 || e.lunar_at < 6 * 60 ? "Tonight" : "Today";
+    if (e.lunar_umbral >= 1)
+      std::snprintf(text, kText, "%s at %s: a total lunar eclipse, the moon red in the earth's shadow.", when, at);
+    else if (e.lunar_umbral > 0)
+      std::snprintf(text, kText, "%s at %s: a partial lunar eclipse, %d%% of the moon in the earth's shadow.",
+                    when, at, int(std::lround(std::min(e.lunar_umbral, 1.0) * 100)));
+    else
+      std::snprintf(text, kText, "%s at %s: a penumbral lunar eclipse, the moon a little dimmed.", when, at);
+  } else {
+    return;
+  }
+  shown = today;
+  next = (next + 1) % 20;
+  SetHelpMessage(text, true, false, true);
+}
+
 
 // After the game's coronas (CCoronas::Render, 0x6FAEC0, its one call), the
 // sun among them: in a solar eclipse the moon over it, a disc the sky's

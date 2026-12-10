@@ -35,11 +35,13 @@ low in the south. NightSky replaces them with:
   earth's shadow on the evening of 14 June, and on 9 December the moon rising
   still partly eclipsed after its total eclipse. In a lunar eclipse the
   earth's shadow crosses the moon's face with its curved edge, the moon in it
-  a dim copper red. Stare at an eclipsed sun for a few seconds and it hurts,
-  as it would: CJ rubs his eyes and coughs as if sprayed in the face and loses
-  a little health (never below a quarter); keep doing it and an afterimage
-  and blurred sight stay with him a while longer each time (single player
-  only).
+  a dim copper red. On a day with one to be seen, a brief help box at the top
+  left says when ("Today at 16:52: an annular solar eclipse, 82% of the sun
+  covered"), and the pause menu's Brief keeps it. Stare at an eclipsed sun
+  for a few seconds and it hurts, as it would: CJ rubs his eyes and coughs as
+  if sprayed in the face and loses a little health (never below a quarter);
+  keep doing it and an afterimage and blurred sight stay with him a while
+  longer each time (single player only).
 - **Meteors:** only as many as there really are. The year's showers on their
   real dates and hours (from where the earth is in its orbit, so 1992's own),
   each rising and falling to its peak at its real rate from the
@@ -178,6 +180,7 @@ They're the same plugin: `Style` in `NightSky.ini` says which.
 | `EyeAdaptation` | 1: the faint stars come out as your eyes get used to the dark |
 | `Moonlight` | 1: a bright moon washes out the faint stars |
 | `EclipseEyes` | 1: staring at a solar eclipse hurts CJ's eyes (single player) |
+| `EclipseNotice` | 1: on a day with an eclipse you can see, a brief help box at the top left says when ("Today at 16:52: an annular solar eclipse, 82% of the sun covered"), once that day, and the pause menu's Brief keeps it (single player) |
 | `MoonShadows` | 1: at night the shadows fall away from the moon, as strong as its light (none to speak of on a moonless night) |
 | `Meteors` | 1: meteors, and the showers on their nights |
 | `Date` | `Story` (1992 on, as the game's days pass), `Today` (your computer's date) or `Fixed` (`Year`, `Month`, `Day`) |
