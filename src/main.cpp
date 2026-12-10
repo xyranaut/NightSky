@@ -82,6 +82,8 @@ auto& g_fog = *reinterpret_cast<float*>(0x00C81300);
 auto& g_cloud = *reinterpret_cast<float*>(0x00C81304);
 auto& g_area = *reinterpret_cast<int32_t*>(0x00B72914);  // CGame::currArea: 0 outside
 auto& g_rw_engine = *reinterpret_cast<uint8_t**>(0x00C97B24);  // RwEngineInstance
+auto& g_screen_h = *reinterpret_cast<int32_t*>(0x00C17048);     // RsGlobal.maximumHeight
+auto& g_screen_w = *reinterpret_cast<int32_t*>(0x00C17044);     // RsGlobal.maximumWidth
 auto& g_star_texture = *reinterpret_cast<void***>(0x00C3E000);  // gpCoronaTexture[0]
 auto& g_sprite_flag = *reinterpret_cast<uint8_t*>(0x00C3E030);
 
@@ -106,6 +108,24 @@ void CloudsRender() { g_clouds_next[g_clouds_call](); }
 constexpr uintptr_t kCloudsCalls[] = {0x0053DCA2, 0x0053DFA0};
 constexpr uintptr_t kMoonCall = 0x00713ABB;
 constexpr uintptr_t kStarCalls[] = {0x00713E81, 0x00713FB9};
+// CTimeCycle::CalcColoursForPoint's call to CShadows::CalcPedShadowValues
+// with the "sun" it has just set (a circle through the day, night or not):
+// at night the moon's way instead, and the shadows as strong as its light.
+constexpr uintptr_t kShadowCall = 0x005612AA;
+using ShadowFn = void(__cdecl*)(float, float, float, float*, float*, float*, float*, float*, float*);
+ShadowFn g_shadow_next = nullptr;
+// The real-time shadows (0x707CA0, its one call): each turned toward the
+// time cycle's "sun"; at night, while it runs, the moon's way instead (and
+// the sun's put back after, for the coronas and the game's own sun).
+constexpr uintptr_t kRealTimeShadowCall = 0x00706B68;
+using RealTimeShadowFn = void(__cdecl*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+RealTimeShadowFn g_rt_shadow_next = nullptr;
+float g_shadow_light[3] = {0, 0, 0};  // the moon's way for the shadows this frame
+bool g_shadow_light_on = false;
+auto& g_sun_index = *reinterpret_cast<int32_t*>(0x00B79FD0);    // CTimeCycle::m_CurrentStoredValue
+float* const g_sun_dirs = reinterpret_cast<float*>(0x00B7CA50);  // CTimeCycle::m_VectorToSun[16]
+// CTimeCycle::m_CurrentColours: m_nShadowStrength, m_nLightShadowStrength, m_nPoleShadowStrength
+uint16_t* const g_shadow_strength = reinterpret_cast<uint16_t*>(0x00B7C4A0 + 0x48);
 
 enum : int {
   kRaster = 1, kAddressU = 3, kAddressV = 4, kZTest = 6, kZWrite = 8, kFilter = 9, kSrcBlend = 10, kDestBlend = 11,
@@ -150,6 +170,11 @@ struct Settings {
   bool stars = true, planets = true, galaxy = true, moon = true, city_lights = true;
   bool adaptation = true, meteors = true, moonlight = true;
   bool hd = true;  // Style: HD (NASA's Milky Way, sharp stars) or SA (the game's own sprites)
+  float moon_size = 2.0f;  // HD's moon, times its real size
+  float meteor_test = 0;   // [Test] Meteors: so many a minute, whatever the night (pictures)
+  bool debug = false;      // [Test] Debug: the eclipse's sums in the log every 2 s
+  bool eclipse_eyes = true;  // staring at a solar eclipse hurts the eyes (single player)
+  bool moon_shadows = true;  // at night the shadows the moon casts
   DateMode date = DateMode::Story;
   int year = 1992, month = 1, day = 1;  // Fixed's date; Story's start
   float brightness = 1.0f;
@@ -180,6 +205,13 @@ void ReadSettings(HMODULE self) {
   g_set.hd = _stricmp(text, "SA") != 0;
   std::memcpy(g_txd_path, path, sizeof g_txd_path);
   if (char* dot = std::strrchr(g_txd_path, '.')) std::memcpy(dot, ".txd", 5);
+  g_set.moon_shadows = on("MoonShadows", true);
+  g_set.eclipse_eyes = on("EclipseEyes", true);
+  GetPrivateProfileStringA("Test", "Meteors", "0", text, sizeof text, path);
+  g_set.meteor_test = std::clamp(float(std::atof(text)), 0.0f, 600.0f);
+  g_set.debug = GetPrivateProfileIntA("Test", "Debug", 0, path) != 0;
+  GetPrivateProfileStringA("NightSky", "MoonSize", "2.0", text, sizeof text, path);
+  g_set.moon_size = std::clamp(float(std::atof(text)), 0.5f, 4.0f);
   GetPrivateProfileStringA("NightSky", "Brightness", "1.0", text, sizeof text, path);
   g_set.brightness = std::clamp(float(std::atof(text)), 0.1f, 4.0f);
   // SA-MP and open.mp: the server sets the clock, and the date is today's.
@@ -415,6 +447,9 @@ struct Moment {
   double jd;
   bool hd;        // HD Sky's sharp stars and Milky Way
   float galaxy_gain;  // a camera's exposure: the Milky Way brighter
+  float moon_d[3];    // the moon's direction (east, north, up)
+  float moon_glow;    // its light on the sky: 0 none .. 1 full and high
+  float moon_radius;  // HD's moon, its radius (radians)
 };
 
 // One light, if it's up, in sight and bright enough.
@@ -430,23 +465,51 @@ void Draw(const Moment& m, const Light& l, float mag, float scale) {
     const float low = 1 - d[2];
     seen += 2.2f * dome * low * low / (std::sqrt(d[0] * d[0] + d[1] * d[1]) + 0.01f);
   }
+  // The moon's light, the more the nearer it: the sky round it bright.
+  if (m.moon_glow > 0 || m.hd) {
+    const float c = d[0] * m.moon_d[0] + d[1] * m.moon_d[1] + d[2] * m.moon_d[2];
+    const float angle = std::acos(std::clamp(c, -1.0f, 1.0f));
+    if (m.hd && angle < m.moon_radius * 1.05f) return;  // (behind the moon)
+    seen += 2.2f * m.moon_glow * std::exp(-(angle / 0.35f) * (angle / 0.35f));
+  }
   const float limit = m.limit - 6.5f * (1 - m.night);  // (only the brightest in twilight)
   if (seen > limit) return;
   float v = std::clamp(1.25f - 0.19f * seen, m.hd ? 0.32f : 0.18f, 1.0f) * Smooth(limit, limit - 0.8f, seen);
+  float cr = 1, cg = 1, cb = 1, twinkle = 1;
   if (l.freq > 0) {
-    const float k = 0.15f + 0.3f * Clamp01(airmass / 6);
-    v *= 1 - k * (0.5f + 0.5f * std::sin(m.secs * l.freq + l.phase));
+    // Twinkling: the air's turbulence, a few rhythms at once (uneven, a few
+    // times a second), deeper low down; the bright ones low down flash
+    // colours too.
+    const float deep = 0.22f + 0.45f * Clamp01((airmass - 1) / 4);
+    const float t = m.secs * l.freq * 2.4f + l.phase;
+    const float tw = 0.55f * std::sin(t) + 0.30f * std::sin(t * 2.31f + 1.7f * l.phase) +
+                     0.15f * std::sin(t * 5.13f + 2.9f * l.phase);
+    twinkle = 1 - deep * (0.5f + 0.5f * tw);
+    v *= twinkle;
+    if (mag < 1.8f) {
+      const float flash = 0.3f * Clamp01((airmass - 1.5f) / 3);
+      cr = 1 + flash * std::sin(t * 3.7f), cg = 1 + flash * std::sin(t * 4.3f + 2.1f), cb = 1 + flash * std::sin(t * 3.1f + 4.2f);
+    }
   }
   v *= 255 * scale * m.clear * g_set.brightness * Smooth(0.0f, 0.04f, d[2]);
   if (v < 3) return;
   v = std::min(v, 255.0f);
-  // (HD's sprite is a sharp point in a faint halo: smaller, the brighter
-  // ones a little bigger)
-  const float size = m.hd && l.size == 1 ? std::clamp(2.0f - 0.22f * mag, 0.75f, 2.4f)
-                                         : std::clamp(0.95f - 0.12f * mag, 0.3f, 1.3f) * l.size;
+  const float size = std::clamp(0.95f - 0.12f * mag, 0.3f, 1.3f) * l.size;
   RwV3d in = {m.cam[0] + d[0] * kDistance, m.cam[1] + d[1] * kDistance, m.cam[2] + d[2] * kDistance}, out;
   float w, h;
   if (!CalcScreenCoors(&in, &out, &w, &h, false, true)) return;
+  if (m.hd && l.size == 1) {
+    // HD: a round sprite so many pixels across, the brighter the bigger, by
+    // the screen's height (the game's sizes are for 4:3: on a wide screen
+    // they'd stretch it): its sharp point a pixel or two, its glow round it.
+    // (its glow swelling and shrinking as it twinkles: seen even where its
+    // middle is as bright as the screen goes)
+    w = h = float(g_screen_h) / 1976.0f * std::clamp(34.0f - 2.6f * mag, 18.0f, 40.0f) * (0.7f + 0.3f * twinkle);
+    RenderBufferedOneXLUSprite(out.x, out.y, out.z, w, h, uint8_t(std::min(255.0f, v * l.r * cr)),
+                               uint8_t(std::min(255.0f, v * l.g * cg)), uint8_t(std::min(255.0f, v * l.b * cb)), 255,
+                               1 / out.z, 255);
+    return;
+  }
   RenderBufferedOneXLUSprite(out.x, out.y, out.z, w * size, h * size, uint8_t(v * l.r), uint8_t(v * l.g),
                              uint8_t(v * l.b), 255, 1 / out.z, 255);
 }
@@ -455,6 +518,7 @@ void Draw(const Moment& m, const Light& l, float mag, float scale) {
 // Milky Way, in J2000 right ascension and declination) and "star".
 void* g_milkyway = nullptr;
 void* g_hd_star = nullptr;
+void* g_hd_moon = nullptr;
 bool LoadHd() {
   static int state = 0;  // 0 not tried, 1 read, 2 not there
   if (state) return state == 1;
@@ -466,9 +530,11 @@ bool LoadHd() {
   if (!txd) return false;
   RwTexture* mw = TexDictionaryFindNamedTexture(txd, "milkyway");
   RwTexture* star = TexDictionaryFindNamedTexture(txd, "star");
+  RwTexture* moon = TexDictionaryFindNamedTexture(txd, "moon");
   if (!mw || !star) return false;
   g_milkyway = *reinterpret_cast<void**>(mw);
   g_hd_star = *reinterpret_cast<void**>(star);
+  g_hd_moon = moon ? *reinterpret_cast<void**>(moon) : nullptr;
   state = 1;
   return true;
 }
@@ -517,6 +583,11 @@ void DrawMilkyWay(const Moment& m, float level) {
         if (const float dome = d[0] * m.dome[0] + d[1] * m.dome[1]; dome > 0) {
           const float low = 1 - std::max(d[2], 0.0f);
           dim += 2.2f * dome * low * low / (std::sqrt(d[0] * d[0] + d[1] * d[1]) + 0.01f);
+        }
+        if (m.moon_glow > 0) {
+          const float c = d[0] * m.moon_d[0] + d[1] * m.moon_d[1] + d[2] * m.moon_d[2];
+          const float angle = std::acos(std::clamp(c, -1.0f, 1.0f));
+          dim += 2.2f * m.moon_glow * std::exp(-(angle / 0.35f) * (angle / 0.35f));
         }
         const float k = level * Smooth(-0.02f, 0.2f, d[2]) * std::pow(10.0f, -0.4f * dim);
         const uint32_t c = uint32_t(std::clamp(k * 255, 0.0f, 255.0f));
@@ -582,6 +653,10 @@ void DrawSky(const Moment& m) {
 // ---- the moon, through the game's own
 
 bool g_moon_pending = false, g_clock_set = false, g_day_set = false, g_cloud_set = false;
+bool g_hd_frame = false;  // this frame's sky HD's: its own moon
+float g_moon_last[3] = {0, 0, -1};  // the moon's way last frame (east, north, up)
+float g_moon_light = 0;             // its light then: 0 none .. 1 full and high
+float g_night_last = 0;
 RwV3d g_moon_at;
 uint16_t g_was_seconds;
 uint8_t g_was_minutes, g_was_hours, g_was_day;
@@ -593,11 +668,20 @@ void RestoreClock() {
   g_clock_set = false;
 }
 
+float Dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+void Normalize(float v[3]) {
+  const float n = std::sqrt(Dot(v, v)) + 1e-9f;
+  for (int k = 0; k < 3; k++) v[k] /= n;
+}
+
 // Where the moon is in the sky (east, north, up), its age and how much light
 // it keeps (an eclipse).
 struct MoonNow {
-  float d[3];
+  float d[3];      // as seen from here (east, north, up)
+  float geo[3];    // as from the earth's middle (its shadow's frame)
+  float radius;    // as seen from here, radians
   double age, eclipse;
+  double umbra, penumbra;  // the earth's shadow's radii where it is, degrees
 };
 MoonNow MoonAt(const Moment& m) {
   MoonNow n;
@@ -605,9 +689,56 @@ MoonNow MoonAt(const Moment& m) {
   Moon(m.jd, &dir, &n.age);
   Light l;
   l.x = float(dir.x), l.y = float(dir.y), l.z = float(dir.z);
-  for (int k = 0; k < 3; k++) n.d[k] = m.frame.To(l, k);
+  for (int k = 0; k < 3; k++) n.geo[k] = m.frame.To(l, k);
+  // From the ground, an earth's radius above the earth's middle: up to a
+  // degree lower (its parallax), and as big as it is from there.
+  const double km = MoonDistanceKm(m.jd);
+  double t[3] = {n.geo[0] * km, n.geo[1] * km, n.geo[2] * km - 6378.14};
+  const double seen = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+  for (int k = 0; k < 3; k++) n.d[k] = float(t[k] / seen);
+  n.radius = float(MoonRadiusDeg(seen) * kDeg);
   n.eclipse = MoonEclipse(m.jd);
+  EarthShadow(m.jd, &n.umbra, &n.penumbra);
   return n;
+}
+
+// A solar eclipse as seen from here (the moon over the sun): where the
+// moon's middle is from the sun's, in the sun's radii, to the right and up
+// as one faces the sun; how big the moon is against it; how much of the sun
+// it covers.
+struct SolarNow {
+  bool on = false;
+  float x = 0, y = 0, ratio = 1, cover = 0;
+};
+SolarNow g_solar;
+int g_coronas_calls = 0;  // (the coronas hook's calls: [Test] Debug)
+
+// How much of a circle of radius 1 one of radius r covers, their middles d apart.
+float CircleCover(float d, float r) {
+  if (d >= 1 + r) return 0;
+  if (d <= std::fabs(1 - r)) return std::min(1.0f, r * r);
+  const float a = r * r * std::acos(std::clamp((d * d + r * r - 1) / (2 * d * r), -1.0f, 1.0f)) +
+                  std::acos(std::clamp((d * d + 1 - r * r) / (2 * d), -1.0f, 1.0f)) -
+                  0.5f * std::sqrt(std::max(0.0f, (-d + r + 1) * (d + r - 1) * (d - r + 1) * (d + r + 1)));
+  return a / float(kPi);
+}
+
+SolarNow SolarAt(const Moment& m, const MoonNow& moon, const float sun[3]) {
+  SolarNow e;
+  const float rs = float(SunRadiusDeg(SunDistanceAu(m.jd)) * kDeg);
+  const float sep = std::acos(std::clamp(moon.d[0] * sun[0] + moon.d[1] * sun[1] + moon.d[2] * sun[2], -1.0f, 1.0f));
+  if (sep >= rs + moon.radius) return e;  // (on the game's sun, wherever that is: the whole eclipse)
+  float right[3] = {sun[1], -sun[0], 0};  // (sun x up)
+  Normalize(right);
+  const float up[3] = {right[1] * sun[2] - right[2] * sun[1], right[2] * sun[0] - right[0] * sun[2],
+                       right[0] * sun[1] - right[1] * sun[0]};
+  float off[3];
+  for (int k = 0; k < 3; k++) off[k] = moon.d[k] - sun[k];
+  e.on = true;
+  e.x = Dot(off, right) / rs, e.y = Dot(off, up) / rs;
+  e.ratio = moon.radius / rs;
+  e.cover = CircleCover(std::sqrt(e.x * e.x + e.y * e.y), e.ratio);
+  return e;
 }
 
 void PlaceMoon(const Moment& m, const MoonNow& moon) {
@@ -637,118 +768,497 @@ void PlaceMoon(const Moment& m, const MoonNow& moon) {
   }
 }
 
-// ---- meteors
-
-// The year's showers: their peak (month, day), how many days either side,
-// meteors a minute at the peak (as seen here: fewer than in life, for the
-// screen's sake), and the radiant they stream from (degrees, J2000).
-struct Shower {
-  int month, day;
-  float width, per_minute, ra, dec;
-};
-constexpr Shower kShowers[] = {
-    {1, 3, 0.6f, 5, 230, 49},   // Quadrantids
-    {4, 22, 1.0f, 1.5f, 272, 33},  // Lyrids
-    {5, 6, 3.0f, 2, 338, -1},   // Eta Aquariids
-    {8, 12, 2.5f, 5, 48, 58},   // Perseids
-    {10, 21, 2.0f, 1.5f, 95, 16},  // Orionids
-    {11, 17, 1.0f, 1.5f, 152, 22},  // Leonids
-    {12, 14, 1.5f, 6, 112, 33},  // Geminids
-};
-constexpr float kSporadicPerMinute = 0.4f;
-
-struct Meteor {
-  float p0[3], t[3];  // where it starts (east, north, up) and the way it goes
-  float speed;        // radians a second
-  float life, age;    // seconds
-  float mag;
-};
-std::vector<Meteor> g_meteors;
-
-float Dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
-void Normalize(float v[3]) {
-  const float n = std::sqrt(Dot(v, v)) + 1e-9f;
-  for (int k = 0; k < 3; k++) v[k] /= n;
+// HD's moon: its near side (the "moon" texture) on a disc facing the camera
+// where it is, its north toward the sky's, lit from the sun's side as it is
+// that night (each point by how squarely the sun lights it there: the real
+// phase, the terminator where it is), the earth's light faint on the rest;
+// a glow round it as bright as it is lit; warmer low down.
+void DrawMoonHd(const Moment& m, const MoonNow& moon, const float sun[3]) {
+  const float* d = moon.d;
+  if (d[2] < -0.03f || !g_hd_moon) return;
+  // Across the disc: north (the celestial pole's way) and west (to the right).
+  Light pole;
+  pole.x = 0, pole.y = 0, pole.z = 1;
+  float north[3] = {m.frame.To(pole, 0), m.frame.To(pole, 1), m.frame.To(pole, 2)};
+  const float along = north[0] * d[0] + north[1] * d[1] + north[2] * d[2];
+  for (int k = 0; k < 3; k++) north[k] -= along * d[k];
+  const float nl = std::sqrt(north[0] * north[0] + north[1] * north[1] + north[2] * north[2]);
+  if (nl < 1e-4f) return;
+  for (float& v : north) v /= nl;
+  const float west[3] = {d[1] * north[2] - d[2] * north[1], d[2] * north[0] - d[0] * north[2],
+                         d[0] * north[1] - d[1] * north[0]};
+  const float lit_part = float(MoonLit(moon.age));
+  const float low = 1 - Smooth(0.0f, 0.35f, d[2]);
+  const float air = std::pow(10.0f, -0.4f * m.extinction * (std::min(1 / (std::max(d[2], 0.0f) + 0.025f), 12.0f) - 1));
+  const float seen = m.clear * Smooth(-0.03f, 0.02f, d[2]);
+  const float k = (0.45f + 0.55f * m.night) * air * seen * float(moon.eclipse);  // (its glow: faint in the day)
+  // The disc: as bright in twilight as at night, the air low down mostly
+  // reddening it; over a bright sky that shows through, pale (cover).
+  const float kd = std::sqrt(std::sqrt(air)) * seen * (1 + 0.25f * (1 - m.night)), cover = 0.4f + 0.6f * m.night;
+  const float tint[3] = {1.0f, 0.97f - 0.12f * low, 0.92f - 0.30f * low};
+  // The "ashen light" (the earth's on its night side): plain beside a thin
+  // crescent, hardly there by the quarter, lost in a twilit sky.
+  const float earthshine = 0.2f * (1 - lit_part) * (1 - lit_part) * (1 - lit_part) * m.night * m.night;
+  const float r = std::tan(moon.radius * g_set.moon_size) * kDistance;
+  // In a lunar eclipse each point as deep in the earth's shadow as it is (from
+  // the earth's middle: the moon's place there, the shadow opposite the sun).
+  const bool shadowed = moon.eclipse < 0.999;
+  const float geo_r = std::tan(moon.radius);
+  RwV3d at = {m.cam[0] + d[0] * kDistance, m.cam[1] + d[1] * kDistance, m.cam[2] + d[2] * kDistance};
+  // The glow round it first: the air it lights in front of it, a smooth haze
+  // (no core: it lies over its dark part as evenly as round it), as bright as
+  // it's lit; rings out to sixteen of its radii.
+  {
+    const float g = 70.0f / 255 * lit_part * k;
+    if (g * 255 >= 2) {
+      // (falling as scattered light does, 1 / (1 + (r / 1.2)^2), eased to
+      // nothing by sixteen radii: smooth through its edge, where a corner in
+      // it would show as a rim)
+      constexpr int kRingsG = 11, kSegsG = 32;
+      constexpr float kRadius[kRingsG] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6, 8, 11, 16};
+      float kLevel[kRingsG];
+      for (int i = 0; i < kRingsG; i++) {
+        const float q = kRadius[i] / 1.2f, tail = 1 / (1 + (16 / 1.2f) * (16 / 1.2f));
+        kLevel[i] = (1 / (1 + q * q) - tail) / (1 - tail);
+      }
+      static Im3DVertex gv[1 + (kRingsG - 1) * kSegsG];
+      static uint16_t gi[kSegsG * 3 + (kRingsG - 2) * kSegsG * 6];
+      const float rg = std::tan(moon.radius * g_set.moon_size) * kDistance;
+      auto c8 = [](float f) { return uint32_t(std::clamp(f, 0.0f, 1.0f) * 255 + 0.5f); };
+      int n = 0, q = 0;
+      for (int ring = 0; ring < kRingsG; ring++)
+        for (int sg = 0; sg < (ring ? kSegsG : 1); sg++) {
+          const float a = 6.2831853f * sg / kSegsG, rr = kRadius[ring] * rg, b = g * kLevel[ring];
+          Im3DVertex& x = gv[n++];
+          x = {};
+          x.x = at.x + (std::cos(a) * west[0] + std::sin(a) * north[0]) * rr;
+          x.y = at.y + (std::cos(a) * west[1] + std::sin(a) * north[1]) * rr;
+          x.z = at.z + (std::cos(a) * west[2] + std::sin(a) * north[2]) * rr;
+          x.colour = 0xFF000000u | c8(b * tint[0]) << 16 | c8(b * tint[1]) << 8 | c8(b * tint[2]);
+        }
+      for (int sg = 0; sg < kSegsG; sg++)
+        gi[q++] = 0, gi[q++] = uint16_t(1 + sg), gi[q++] = uint16_t(1 + (sg + 1) % kSegsG);
+      for (int ring = 1; ring < kRingsG - 1; ring++)
+        for (int sg = 0; sg < kSegsG; sg++) {
+          const uint16_t a = uint16_t(1 + (ring - 1) * kSegsG + sg), b = uint16_t(1 + (ring - 1) * kSegsG + (sg + 1) % kSegsG);
+          gi[q++] = a, gi[q++] = uint16_t(a + kSegsG), gi[q++] = b;
+          gi[q++] = b, gi[q++] = uint16_t(a + kSegsG), gi[q++] = uint16_t(b + kSegsG);
+        }
+      RenderState(kRaster, 0);
+      RenderState(kZTest, 0);
+      RenderState(kZWrite, 0);
+      RenderState(kVertexAlpha, 1);
+      RenderState(kSrcBlend, kBlendOne);
+      RenderState(kDestBlend, kBlendOne);
+      if (Im3DTransform(gv, uint32_t(n), nullptr, kIm3DFlags)) {
+        Im3DRenderIndexed(kTriList, gi, q);
+        Im3DEnd();
+      }
+    }
+  }
+  // The disc: rings out from its middle.
+  constexpr int kRings = 10, kSegs = 40;
+  static Im3DVertex v[1 + kRings * kSegs];
+  static uint16_t idx[kSegs * 3 + (kRings - 1) * kSegs * 6];
+  static bool made = false;
+  if (!made) {
+    int n = 0;
+    for (int s = 0; s < kSegs; s++) idx[n++] = 0, idx[n++] = uint16_t(1 + s), idx[n++] = uint16_t(1 + (s + 1) % kSegs);
+    for (int ring = 1; ring < kRings; ring++)
+      for (int s = 0; s < kSegs; s++) {
+        const uint16_t a = uint16_t(1 + (ring - 1) * kSegs + s), b = uint16_t(1 + (ring - 1) * kSegs + (s + 1) % kSegs);
+        const uint16_t c = uint16_t(a + kSegs), e = uint16_t(b + kSegs);
+        idx[n++] = a, idx[n++] = c, idx[n++] = b, idx[n++] = b, idx[n++] = c, idx[n++] = e;
+      }
+    made = true;
+  }
+  // (two passes: the sunlit part laid over the sky, as opaque as it's lit,
+  // the night side not drawn dark over it but the earth's faint light added)
+  bool ashen = false;
+  auto vertex = [&](int i, float u, float vv) {
+    // The moon's surface there: its normal, toward us and across.
+    const float z = std::sqrt(std::max(0.0f, 1 - u * u - vv * vv));
+    float n[3];
+    for (int q = 0; q < 3; q++) n[q] = u * west[q] + vv * north[q] - z * d[q];
+    const float sunlit = Smooth(-0.04f, 0.10f, n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2]);
+    double ecl[3] = {1, 1, 1};
+    if (shadowed && !ashen) {
+      float p[3];
+      for (int q = 0; q < 3; q++) p[q] = moon.geo[q] + (u * west[q] + vv * north[q]) * geo_r;
+      Normalize(p);
+      const double gap = std::acos(std::clamp(-Dot(p, sun), -1.0f, 1.0f)) / kDeg;
+      EclipseLight(gap, moon.umbra, moon.penumbra, ecl);
+    }
+    // (the sunlit part premultiplied: its light, plus the sky through what isn't covered)
+    // (low down and in twilight brighter still, against a brighter sky: as the
+    // eye sees a low crescent at dawn, near white; high at night as it is,
+    // its seas and craters kept)
+    const float b = ashen ? kd * earthshine * (1 - sunlit) : kd * 0.82f * (1 + 0.6f * low + 0.5f * (1 - m.night)) * sunlit;
+    const uint32_t alpha = ashen ? 255u : uint32_t(std::clamp(sunlit * cover, 0.0f, 1.0f) * 255 + 0.5f);
+    Im3DVertex& x = v[i];
+    x = {};
+    x.x = at.x + (u * west[0] + vv * north[0]) * r;
+    x.y = at.y + (u * west[1] + vv * north[1]) * r;
+    x.z = at.z + (u * west[2] + vv * north[2]) * r;
+    auto c8 = [](float f) { return uint32_t(std::clamp(f, 0.0f, 1.0f) * 255 + 0.5f); };
+    x.colour = alpha << 24 | c8(b * tint[0] * float(ecl[0])) << 16 | c8(b * tint[1] * float(ecl[1])) << 8 |
+               c8(b * tint[2] * float(ecl[2]));
+    x.u = 0.5f + 0.5f * u, x.v = 0.5f - 0.5f * vv;  // (the texture: east, its right, our west)
+  };
+  auto mesh = [&]() {
+    vertex(0, 0, 0);
+    for (int ring = 1; ring <= kRings; ring++)
+      for (int s = 0; s < kSegs; s++) {
+        const float a = 6.2831853f * s / kSegs, rr = float(ring) / kRings;
+        vertex(1 + (ring - 1) * kSegs + s, rr * std::cos(a), rr * std::sin(a));
+      }
+    if (Im3DTransform(v, uint32_t(std::size(v)), nullptr, kIm3DFlags)) {
+      Im3DRenderIndexed(kTriList, idx, int(std::size(idx)));
+      Im3DEnd();
+    }
+  };
+  const uintptr_t was[] = {GetRenderState(kAddressU), GetRenderState(kAddressV), GetRenderState(kFilter),
+                           GetRenderState(kFog), GetRenderState(kCull)};
+  RenderState(kZTest, 0);
+  RenderState(kZWrite, 0);
+  RenderState(kVertexAlpha, 1);
+  RenderState(kRaster, reinterpret_cast<uintptr_t>(g_hd_moon));
+  RenderState(kAddressU, kAddressClamp);
+  RenderState(kAddressV, kAddressClamp);
+  RenderState(kFilter, kFilterLinearMipLinear);
+  RenderState(kFog, 0);
+  RenderState(kCull, kCullNone);
+  RenderState(kSrcBlend, kBlendOne);  // (the sunlit part over the sky, its surface as it is)
+  RenderState(kDestBlend, 6);         // (INVSRCALPHA)
+  ashen = false;
+  mesh();
+  if (earthshine * kd > 0.004f) {
+    RenderState(kSrcBlend, kBlendOne);  // (the night side: the earth's light added)
+    RenderState(kDestBlend, kBlendOne);
+    ashen = true;
+    mesh();
+  }
+  RenderState(kAddressU, was[0]);
+  RenderState(kAddressV, was[1]);
+  RenderState(kFilter, was[2]);
+  RenderState(kFog, was[3]);
+  RenderState(kCull, was[4]);
 }
 
-// A meteor from a radiant (east, north, up): somewhere 10 to 60 degrees
-// from it, going away from it.
-void Spawn(const float r[3], float mag) {
-  float a[3] = {r[1], -r[0], 0};  // (some direction across the radiant)
-  if (Dot(a, a) < 1e-4f) a[0] = 1, a[1] = 0, a[2] = 0;
-  Normalize(a);
-  const float b[3] = {r[1] * a[2] - r[2] * a[1], r[2] * a[0] - r[0] * a[2], r[0] * a[1] - r[1] * a[0]};
-  const float spin = float(2 * kPi) * Random(), off = float((10 + 50 * Random()) * kDeg);
+// ---- meteors
+
+// The year's showers as the International Meteor Organization gives them:
+// the sun's longitude at the peak (J2000, degrees: the same point in the
+// earth's orbit each year, so each year's own dates and hours), the peak's
+// zenithal hourly rate (meteors an hour for one watcher, the radiant
+// overhead, a sky to magnitude 6.5), how fast it rises and falls (ZHR times
+// 10^-B per degree from the peak), the population index (how many more each
+// magnitude fainter), the speed they hit the air at (km/s), the radiant at
+// the peak (J2000) and its drift a day. No outbursts: the usual years'.
+struct Shower {
+  float peak, zhr, rise, fall, r, speed, ra, dec, dra, ddec;
+};
+constexpr Shower kShowers[] = {
+    {283.15f, 110, 2.5f, 2.5f, 2.1f, 41, 230, 49, 0.8f, -0.2f},   // Quadrantids (early January)
+    {32.32f, 18, 0.3f, 0.3f, 2.1f, 49, 271, 34, 1.1f, 0.0f},      // Lyrids (April)
+    {45.5f, 50, 0.08f, 0.08f, 2.4f, 66, 338, -1, 0.9f, 0.4f},     // Eta Aquariids (May)
+    {127.0f, 25, 0.09f, 0.09f, 2.5f, 41, 340, -16, 0.8f, 0.2f},   // Southern Delta Aquariids (July)
+    {127.0f, 5, 0.04f, 0.04f, 2.5f, 23, 307, -10, 0.9f, 0.3f},    // Alpha Capricornids (July)
+    {140.0f, 100, 0.20f, 0.40f, 2.2f, 59, 48, 58, 1.3f, 0.2f},    // Perseids (August)
+    {208.0f, 20, 0.12f, 0.12f, 2.5f, 66, 95, 16, 0.7f, 0.1f},     // Orionids (October)
+    {197.0f, 5, 0.026f, 0.026f, 2.3f, 27, 32, 9, 0.8f, 0.3f},     // Southern Taurids (October)
+    {230.0f, 5, 0.026f, 0.026f, 2.3f, 29, 58, 22, 0.8f, 0.2f},    // Northern Taurids (November)
+    {235.27f, 15, 0.4f, 0.4f, 2.5f, 71, 152, 22, 0.7f, -0.4f},    // Leonids (November)
+    {262.2f, 120, 0.39f, 0.81f, 2.6f, 35, 112, 33, 1.0f, -0.1f},  // Geminids (December)
+    {270.7f, 10, 0.6f, 0.6f, 3.0f, 33, 217, 76, 0.0f, 0.0f},      // Ursids (December)
+};
+// The stray (sporadic) meteors of any night, from no shower: about 2 an hour
+// in the evening to 14 before dawn (the earth's morning side runs into them),
+// to magnitude 6.5; population index 3.
+constexpr float kSporadicEvening = 2, kSporadicDawn = 14, kSporadicR = 3.0f;
+
+// A meteor: a grain hitting the air, its path straight (a great circle on
+// the sky), slowing as it burns; its light rising smoothly as it ablates (no
+// twinkle: it's the air itself glowing, 100 km up), the bright ones flaring
+// where they break up, ending suddenly. Behind it the air it lit glows a
+// moment and fades: each frame where its head was and how bright, kept, the
+// trail drawn from those as each fades (brighter, longer where it flared).
+constexpr int kWake = 72;  // (frames of its wake kept)
+struct Meteor {
+  float p0[3], t[3];  // where it starts (east, north, up) and the way it goes
+  float speed;        // radians a second, at the start
+  float slow;         // how much it slows by its end (0.15 .. 0.5)
+  float span;         // the time its slowing is measured over (its life as it started)
+  float life, age;    // seconds
+  float mag;          // at its brightest
+  float colour[3];    // its head: white-hot, blue-white when fast, yellower when slow
+  float trail[3];     // the air glowing behind it: green (oxygen, magnesium) when fast, yellow-orange (sodium) when slow
+  float train;        // seconds a faint glowing train stays on its path after it's gone (bright, fast ones)
+  float glow;         // seconds the air behind it glows (its wake's fading)
+  float flare_at[3], flare[3];  // flares: when (of its life) and how much brighter
+  float split_at;     // when it breaks in two (of its life), 0: it doesn't
+  bool piece;         // a fragment of another
+  int wake_n = 0, wake_head = 0;
+  float wake_age[kWake], wake_ang[kWake], wake_b[kWake];
+};
+// How far along its path it is (radians) at an age: slowing as it goes.
+float MeteorAngle(const Meteor& e, float age) {
+  return e.speed * (age - e.slow * age * age * age / (3 * e.span * e.span));
+}
+// Its light at an age, 0 .. about 1: rising as it burns, its
+// flares, gone suddenly at the end.
+float MeteorLight(const Meteor& e, float age) {
+  const float x = age / e.life;
+  if (x <= 0 || x >= 1) return 0;
+  float b = 0.25f + 0.75f * std::pow(x, 0.7f);
+  for (int k = 0; k < 3; k++) {
+    const float d = (x - e.flare_at[k]) / 0.045f;
+    b += e.flare[k] * std::exp(-d * d);
+  }
+  return b * (1 - Smooth(0.9f, 1.0f, x));
+}
+std::vector<Meteor> g_meteors;
+
+
+// A meteor's magnitude: as many more each magnitude fainter as r says, down
+// to the faintest the sky shows (`limit`); a fireball now and then.
+float MeteorMag(float limit, float r) {
+  const float u = std::max(Random(), 1e-6f);
+  return std::max(limit + std::log(u) / std::log(r), -6.0f);
+}
+
+// A meteor from a radiant (east, north, up) at `kms` km/s: somewhere in the
+// sky above 8 degrees (and not within 3 of the radiant), going away from it,
+// as fast across the sky as its speed and distance make it (about 100 km up:
+// far off low down) and the angle from the radiant (short and slow near it),
+// lasting as long as 15 to 50 km of air takes at its speed.
+void Spawn(const float r[3], float mag, float kms) {
   Meteor m;
-  for (int k = 0; k < 3; k++)
-    m.p0[k] = r[k] * std::cos(off) + (a[k] * std::cos(spin) + b[k] * std::sin(spin)) * std::sin(off);
-  if (m.p0[2] < 0.15f) return;
+  for (int tries = 0;; tries++) {
+    if (tries == 8) return;
+    const float z = 0.14f + 0.86f * Random(), az = float(2 * kPi) * Random();  // (8 degrees up, or more)
+    const float h = std::sqrt(1 - z * z);
+    m.p0[0] = h * std::cos(az), m.p0[1] = h * std::sin(az), m.p0[2] = z;
+    if (Dot(m.p0, r) < 0.9986f) break;
+  }
   for (int k = 0; k < 3; k++) m.t[k] = m.p0[k] - r[k];
   const float along = Dot(m.t, m.p0);
   for (int k = 0; k < 3; k++) m.t[k] -= m.p0[k] * along;
   Normalize(m.t);
-  m.speed = float((15 + 25 * Random()) * kDeg);
-  m.life = 0.35f + 0.6f * Random();
+  const float from = std::acos(std::clamp(Dot(m.p0, r), -1.0f, 1.0f));
+  const float km = 100.0f / std::max(m.p0[2], 0.2f);
+  m.speed = kms / km * std::sin(from) * (0.8f + 0.4f * Random());
+  m.life = (15 + 35 * Random()) / kms * (1 + 0.15f * std::max(0.0f, 2 - mag));  // (the bright ones bigger)
+  m.life = std::clamp(m.life, 0.15f, 2.5f);
   m.age = 0;
   m.mag = mag;
-  if (g_meteors.size() < 6) g_meteors.push_back(m);
+  // Its colours by its speed (a fast one burns hotter: bluer head, the air
+  // behind it green; a slow one yellow to orange), and a little each its own.
+  const float fast = Smooth(30, 65, kms), own = Random();
+  const float head[3] = {1.0f - 0.15f * fast, 0.93f + 0.05f * fast, 0.78f + 0.22f * fast};
+  float trail[3] = {1.0f - 0.68f * fast, 0.6f + 0.4f * fast, 0.25f + 0.2f * fast};
+  if (own < 0.12f) trail[0] = 0.45f, trail[1] = 1.0f, trail[2] = 0.55f;        // (some green whatever their speed)
+  else if (own > 0.92f) trail[0] = 1.0f, trail[1] = 0.62f, trail[2] = 0.3f;    // (some orange)
+  for (int k = 0; k < 3; k++) m.colour[k] = head[k], m.trail[k] = trail[k];
+  m.train = mag < -1 && kms > 45 ? 1.0f + 1.5f * Random() : 0;
+  m.slow = 0.15f + 0.35f * Random();
+  m.span = m.life;
+  m.glow = 0.07f + 0.05f * Random() + 0.06f * std::clamp(1.5f - mag, 0.0f, 4.0f);  // (a fireball's air glows longer)
+  // (flares only on the bright ones, where they break up; a fireball's
+  // last one its burst at the end; a faint one burns out smoothly)
+  const int flares = mag < -2 ? 2 + (Random() < 0.5f) : mag < 1 ? int(Random() * 2.5f) : 0;
+  for (int k = 0; k < 3; k++) {
+    m.flare_at[k] = 0.35f + 0.55f * Random();
+    m.flare[k] = k < flares ? 0.4f + 1.2f * Random() : 0;
+  }
+  if (mag < -2) m.flare_at[0] = 0.86f + 0.06f * Random(), m.flare[0] = 1.5f + Random();
+  m.split_at = mag < 0 && Random() < 0.4f ? 0.6f + 0.25f * Random() : 0;
+  m.piece = false;
+  if (g_meteors.size() < 8) g_meteors.push_back(m);
+}
+
+// The sun's longitude (J2000, degrees) at a Julian date: where the earth is
+// in its orbit, which fixes the showers.
+float SunLongitude2000(double jd) {
+  double lambda, beta, sun;
+  MoonSun(jd, &lambda, &beta, &sun);
+  const double years = (jd - 2451545.0) / 365.25;
+  return float(std::fmod(std::fmod(sun - 0.013970 * years, 360.0) + 360.0, 360.0));
 }
 
 // This frame's new meteors (dt seconds), and those under way drawn: a head
 // and a fading trail.
 void Meteors(const Moment& m, float dt) {
-  if (m.night > 0.6f && m.clear > 0.5f) {
-    int year, month;
-    double day;
-    CalendarDate(m.jd, &year, &month, &day);
+  // Only as many as there were: each meteor's chance this frame is its
+  // rate (meteors a second of watching, for the sky as dark as it is here)
+  // times dt. A watcher's hourly rate: ZHR x the radiant's height (sine) x
+  // r^(limit - 6.5).
+  const float seen = Smooth(0.5f, 0.9f, m.night) * Smooth(0.3f, 0.7f, m.clear);
+  if (seen > 0) {
+    const float limit = std::clamp(m.limit, -2.0f, 6.8f);
+    const float sun_lon = SunLongitude2000(m.jd);
+    double pm[3][3];
+    Precession(m.jd, pm);
     for (const Shower& s : kShowers) {
-      double off = m.jd - JulianDay(year, s.month, s.day);
-      if (off > 182) off -= 365.25;
-      if (off < -182) off += 365.25;
-      const float activity = std::exp(-float(off * off) / (s.width * s.width));
-      if (activity < 0.02f) continue;
-      Vec3 v = FromRaDec(s.ra * kDeg, s.dec * kDeg);
-      double pm[3][3];
-      Precession(m.jd, pm);
-      v = Apply(pm, v);
-      Light r;
-      r.x = float(v.x), r.y = float(v.y), r.z = float(v.z);
-      const float rad[3] = {m.frame.To(r, 0), m.frame.To(r, 1), m.frame.To(r, 2)};
+      float off = std::fmod(sun_lon - s.peak + 540.0f, 360.0f) - 180;  // (degrees, about days)
+      const float zhr = s.zhr * std::pow(10.0f, -(off < 0 ? s.rise : s.fall) * std::fabs(off));
+      if (zhr < 0.3f) continue;
+      Vec3 v = Apply(pm, FromRaDec((s.ra + s.dra * off) * kDeg, (s.dec + s.ddec * off) * kDeg));
+      Light rl;
+      rl.x = float(v.x), rl.y = float(v.y), rl.z = float(v.z);
+      const float rad[3] = {m.frame.To(rl, 0), m.frame.To(rl, 1), m.frame.To(rl, 2)};
       if (rad[2] <= 0) continue;  // (its radiant below the horizon: none)
-      if (Random() < s.per_minute * activity * rad[2] * dt / 60) Spawn(rad, 3.5f * Random() - 1);
+      const float per_hour = zhr * rad[2] * std::pow(s.r, limit - 6.5f) * seen;
+      if (Random() < per_hour * dt / 3600) Spawn(rad, MeteorMag(limit, s.r), s.speed);
     }
-    if (Random() < kSporadicPerMinute * dt / 60) {
-      float r[3] = {2 * Random() - 1, 2 * Random() - 1, 2 * Random() - 1};
-      Normalize(r);
-      Spawn(r, 1 + 2.5f * Random());
+    // The stray ones, more as the earth's leading side (the apex: 90 degrees
+    // behind the sun along the ecliptic) turns up toward dawn.
+    Vec3 apex = FromEcliptic(sun_lon - 90.0, 0, 23.43929);
+    apex = Apply(pm, apex);
+    Light al;
+    al.x = float(apex.x), al.y = float(apex.y), al.z = float(apex.z);
+    const float up = m.frame.To(al, 2);
+    const float per_hour = (kSporadicEvening + (kSporadicDawn - kSporadicEvening) * 0.5f * (1 + up)) *
+                           std::pow(kSporadicR, limit - 6.5f) * seen;
+    if (Random() < (per_hour + 60 * g_set.meteor_test) * dt / 3600) {
+      float r[3];  // (its own radiant: anywhere above the horizon, more of them high)
+      const float z = std::sqrt(Random()), az = float(2 * kPi) * Random(), h = std::sqrt(1 - z * z);
+      r[0] = h * std::cos(az), r[1] = h * std::sin(az), r[2] = z;
+      Spawn(r, g_set.meteor_test > 0 ? -2 + 4.5f * Random() : MeteorMag(limit, kSporadicR), 20 + 50 * Random());
     }
   }
+  std::vector<Meteor> pieces;
   for (size_t i = 0; i < g_meteors.size();) {
     Meteor& e = g_meteors[i];
+    const float was = e.age;
     e.age += dt;
-    if (e.age > e.life) {
+    if (e.age > e.life + std::max(5 * e.glow, e.train)) {
       g_meteors.erase(g_meteors.begin() + i);
       continue;
     }
-    const float fade = std::sin(float(kPi) * e.age / e.life);  // (brightens, then goes out)
-    for (int k = 0; k < 8; k++) {
-      const float back = e.age - 0.02f * k;
-      if (back < 0) break;
-      const float ang = e.speed * back;
+    if (was >= e.life) {  // (gone: only its wake and train, drawn with the trails)
+      i++;
+      continue;
+    }
+    const float age = std::min(e.age, e.life);
+    const float ang = MeteorAngle(e, age), light = MeteorLight(e, age);
+    // Its wake: where it is and how bright, this frame.
+    e.wake_age[e.wake_head] = age, e.wake_ang[e.wake_head] = ang, e.wake_b[e.wake_head] = light;
+    e.wake_head = (e.wake_head + 1) % kWake;
+    e.wake_n = std::min(e.wake_n + 1, kWake);
+    float pos[3], dir[3];
+    for (int k = 0; k < 3; k++) {
+      pos[k] = e.p0[k] * std::cos(ang) + e.t[k] * std::sin(ang);
+      dir[k] = -e.p0[k] * std::sin(ang) + e.t[k] * std::cos(ang);
+    }
+    // Breaking up: one or two pieces from here, a little apart, dimmer, slower, soon gone.
+    if (e.split_at > 0 && was < e.split_at * e.life && e.age >= e.split_at * e.life) {
+      float side[3] = {pos[1] * dir[2] - pos[2] * dir[1], pos[2] * dir[0] - pos[0] * dir[2], pos[0] * dir[1] - pos[1] * dir[0]};
+      Normalize(side);
+      const int n = 1 + (Random() < 0.4f);
+      for (int j = 0; j < n; j++) {
+        Meteor f = e;
+        const float turn = (j ? -1.0f : 1.0f) * (0.01f + 0.02f * Random());  // (radians off its way)
+        for (int k = 0; k < 3; k++) f.p0[k] = pos[k], f.t[k] = dir[k] + side[k] * turn;
+        Normalize(f.t);
+        f.speed = e.speed * (1 - e.slow * e.split_at * e.split_at) * (0.85f + 0.1f * Random());
+        f.life = f.span = (1 - e.split_at) * e.life * (0.6f + 0.5f * Random());
+        f.age = 0, f.mag = e.mag + 1 + Random(), f.train = 0, f.split_at = 0, f.piece = true, f.wake_n = 0, f.wake_head = 0;
+        f.flare[0] = f.flare[1] = f.flare[2] = 0;
+        pieces.push_back(f);
+      }
+      e.life = std::max(e.age + 0.05f, e.life * (e.split_at + 0.08f));  // (the main one soon spent too)
+    }
+    // Its head, as a star (its trail after: DrawMeteorTrails).
+    if (light > 0.01f) {
       Light l;
-      l.x = e.p0[0] * std::cos(ang) + e.t[0] * std::sin(ang);
-      l.y = e.p0[1] * std::cos(ang) + e.t[1] * std::sin(ang);
-      l.z = e.p0[2] * std::cos(ang) + e.t[2] * std::sin(ang);
-      // (already east, north, up: drawn through an identity frame)
-      Moment local = m;
+      l.x = pos[0], l.y = pos[1], l.z = pos[2];
+      Moment local = m;  // (already east, north, up: through an identity frame)
       local.frame = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
       local.dome[0] = local.dome[1] = 0;
-      l.r = 1, l.g = 0.97f, l.b = 0.9f;
+      l.r = e.colour[0], l.g = e.colour[1], l.b = e.colour[2];
       l.freq = 0;
-      l.size = 0.8f - 0.07f * k;
-      Draw(local, l, e.mag + 0.35f * k + 2.5f * (1 - fade), 1);
+      Draw(local, l, e.mag - 2.5f * std::log10(std::max(light, 0.02f)), 1);
     }
     i++;
+  }
+  for (Meteor& f : pieces)
+    if (g_meteors.size() < 10) g_meteors.push_back(f);
+}
+
+// The meteors' trails, from their wakes: each point the head passed glows as
+// bright as the head was there, fading as the moment it passed recedes
+// (exp(-time/glow)): so the trail grows behind it, keeps its flares, and dies
+// away after it's gone. Soft across (dark at its sides, its colour along the
+// middle), white-hot where fresh, then the colour of the air it lit (green
+// behind a fast one, yellow to orange behind a slow one), then the air's
+// faint red as it fades. After a bright fast one, a faint green train on its
+// path for a second or two. Additive, no texture.
+void DrawMeteorTrails(const Moment& m) {
+  if (g_meteors.empty()) return;
+  const float red[3] = {0.85f, 0.32f, 0.22f};
+  static Im3DVertex v[3 * kWake];
+  static uint16_t idx[12 * kWake];
+  for (const Meteor& e : g_meteors) {
+    if (e.wake_n < 2) continue;
+    const float peak = Clamp01((m.limit - e.mag) / 4) * m.clear * g_set.brightness;
+    if (peak < 0.02f) continue;
+    const bool gone = e.age > e.life;
+    const float train = gone && e.train > 0 ? Clamp01(1 - (e.age - e.life) / e.train) : 0;
+    int n = 0;
+    for (int j = 0; j < e.wake_n; j++) {  // newest (the head) first
+      const int w = (e.wake_head - 1 - j + 2 * kWake) % kWake;
+      const float since = e.age - e.wake_age[w];  // (how long ago it passed there)
+      const float left = std::exp(-since / e.glow);
+      float b = peak * e.wake_b[w] * left * 0.9f, c[3];
+      const float fresh = Smooth(0.0f, 0.5f, since / e.glow), old = Smooth(1.3f, 3.5f, since / e.glow);
+      for (int k = 0; k < 3; k++) c[k] = (e.colour[k] * (1 - fresh) + e.trail[k] * fresh) * (1 - old) + red[k] * old;
+      if (train > 0) {  // (the train: green, even, fading)
+        const float tb = 0.2f * peak * train * train;
+        const float mix = tb / std::max(b + tb, 1e-4f);
+        c[0] += (0.4f - c[0]) * mix, c[1] += (0.95f - c[1]) * mix, c[2] += (0.55f - c[2]) * mix;
+        b += tb;
+      }
+      if (b < 0.004f && j > 0 && n > 1) break;  // (faded out from here on)
+      const float ang = e.wake_ang[w];
+      float p[3], dir[3];
+      for (int k = 0; k < 3; k++) {
+        p[k] = e.p0[k] * std::cos(ang) + e.t[k] * std::sin(ang);
+        dir[k] = -e.p0[k] * std::sin(ang) + e.t[k] * std::cos(ang);
+      }
+      float across[3] = {p[1] * dir[2] - p[2] * dir[1], p[2] * dir[0] - p[0] * dir[2], p[0] * dir[1] - p[1] * dir[0]};
+      Normalize(across);
+      const float half = (0.0007f + 0.0011f * std::sqrt(Clamp01(b)) + 0.0012f * train) * kDistance;
+      auto c8 = [](float x) { return uint32_t(std::clamp(x, 0.0f, 1.0f) * 255 + 0.5f); };
+      const uint32_t middle = 0xFF000000u | c8(b * c[0]) << 16 | c8(b * c[1]) << 8 | c8(b * c[2]);
+      for (int side = 0; side < 3; side++) {
+        Im3DVertex& x = v[3 * n + side];
+        x = {};
+        const float s = (side - 1) * half;
+        x.x = m.cam[0] + p[0] * kDistance + across[0] * s;
+        x.y = m.cam[1] + p[1] * kDistance + across[1] * s;
+        x.z = m.cam[2] + p[2] * kDistance + across[2] * s;
+        x.colour = side == 1 ? middle : 0xFF000000u;
+      }
+      n++;
+    }
+    if (n < 2) continue;
+    for (int i = 0; i + 1 < n; i++)
+      for (int h = 0; h < 2; h++) {
+        const uint16_t a = uint16_t(3 * i + h), b = uint16_t(a + 1), c = uint16_t(a + 3), d = uint16_t(a + 4);
+        const uint16_t q[6] = {a, b, c, b, d, c};
+        std::memcpy(idx + 12 * i + 6 * h, q, sizeof q);
+      }
+    RenderState(kRaster, 0);
+    RenderState(kZTest, 0);
+    RenderState(kZWrite, 0);
+    RenderState(kVertexAlpha, 1);
+    RenderState(kSrcBlend, kBlendOne);
+    RenderState(kDestBlend, kBlendOne);
+    if (Im3DTransform(v, uint32_t(3 * n), nullptr, kIm3DFlags)) {
+      Im3DRenderIndexed(kTriList, idx, 12 * (n - 1));
+      Im3DEnd();
+    }
   }
 }
 
@@ -818,9 +1328,17 @@ void __cdecl CloudsRenderHook() {
   m.frame = Local(lat, SiderealDegrees(m.jd, lon));
   Precess(m.jd);
   const MoonNow moon = MoonAt(m);
-  // A bright moon up washes out the faint stars and the Milky Way.
-  if (g_set.moonlight)
-    m.limit -= 1.8f * float(MoonLit(moon.age) * moon.eclipse) * Smooth(-0.05f, 0.3f, moon.d[2]);
+  // A bright moon up washes out the faint stars and the Milky Way: all over
+  // (a full moon high: about the fourth magnitude at best), and more round it.
+  for (int k = 0; k < 3; k++) m.moon_d[k] = moon.d[k];
+  m.moon_radius = moon.radius * g_set.moon_size;
+  m.moon_glow = g_set.moonlight
+                    ? float(MoonLit(moon.age) * moon.eclipse) * Smooth(-0.05f, 0.3f, moon.d[2]) * m.night
+                    : 0;
+  m.limit -= 1.6f * m.moon_glow;
+  for (int k = 0; k < 3; k++) g_moon_last[k] = moon.d[k];
+  g_moon_light = float(MoonLit(moon.age) * moon.eclipse) * Smooth(0.03f, 0.35f, moon.d[2]) * m.clear;
+  g_night_last = m.night;
   if (m.night > 0.01f && m.clear > 0.01f && (g_set.stars || g_set.planets || g_set.galaxy || g_set.meteors)) {
     DrawSky(m);
     if (g_set.meteors) {
@@ -828,9 +1346,35 @@ void __cdecl CloudsRenderHook() {
       InitSpriteBuffer();
       Meteors(m, dt);
       FlushSpriteBuffer();
+      DrawMeteorTrails(m);
     }
   }
-  if (g_set.moon) PlaceMoon(m, moon);
+  g_hd_frame = m.hd;
+  const Vec3 sv = Sun(m.jd);  // (of the date, as the moon's)
+  Light sl;
+  sl.x = float(sv.x), sl.y = float(sv.y), sl.z = float(sv.z);
+  const float sun[3] = {m.frame.To(sl, 0), m.frame.To(sl, 1), m.frame.To(sl, 2)};
+  g_solar = g_set.moon ? SolarAt(m, moon, sun) : SolarNow{};
+  if (g_set.debug) {
+    static uint32_t last = 0;
+    if (g_time_ms - last > 2000) {
+      last = g_time_ms;
+      const float* gs = g_sun_dirs + 3 * (g_sun_index & 15);
+      char line[400];
+      std::snprintf(line, sizeof line,
+                    "NightSky: jd %.4f moon up %.3f (geo %.3f) radius %.4f deg; sun up %.3f; solar %d x %.2f y %.2f "
+                    "ratio %.3f cover %.2f; game sun %.2f %.2f %.2f size %.2f far %.0f; coronas hook %d\n",
+                    m.jd, moon.d[2], moon.geo[2], moon.radius / kDeg, sun[2], int(g_solar.on), g_solar.x, g_solar.y,
+                    g_solar.ratio, g_solar.cover, gs[0], gs[1], gs[2], *reinterpret_cast<const float*>(0x00B7C4DC),
+                    *reinterpret_cast<const float*>(0x00C3EF9C), g_coronas_calls);
+      OutputDebugStringA(line);
+    }
+  }
+  if (g_set.moon && m.hd) {  // (HD: its own moon; the game's left out)
+    DrawMoonHd(m, moon, sun);
+  } else if (g_set.moon) {
+    PlaceMoon(m, moon);
+  }
   CloudsRender();
   g_moon_pending = false;
   RestoreClock();
@@ -848,6 +1392,7 @@ void __cdecl CloudsRenderAt() {
 // The moon's CalcScreenCoors: the moon's place (and the clock back, the
 // brightness taken; the day stays until its phase is drawn).
 bool __cdecl MoonCoorsHook(const RwV3d* in, RwV3d* out, float* w, float* h, bool far_check, bool near_check) {
+  if (g_hd_frame) return false;  // (HD draws its own moon)
   if (g_moon_pending) {
     g_moon_pending = false;
     RestoreClock();
@@ -862,6 +1407,288 @@ template <int K>
 bool __cdecl StarCoorsHook(const RwV3d* in, RwV3d* out, float* w, float* h, bool far_check, bool near_check) {
   if (g_set.stars && g_area == 0) return false;
   return g_star_next[K](in, out, w, h, far_check, near_check);
+}
+
+// The shadows' light at night: the moon's way, while it's up (blended in as
+// the sky darkens), and their strength the night's as the time cycle has it
+// times the moon's light (a moonless night: faint).
+void __cdecl ShadowHook(float x, float y, float z, float* a, float* b, float* c, float* d, float* e, float* f) {
+  if (g_solar.on && g_solar.cover > 0.01f) {
+    // A solar eclipse: the sun's glow as much less as it's covered, the
+    // day's light and sky dimmer only when most of it is (the eyes adapt).
+    const float light = 1 - 0.8f * Smooth(0.55f, 1.0f, g_solar.cover);
+    float* ambient = reinterpret_cast<float*>(0x00B7C4A0);  // ambient, ambient for objects
+    for (int i = 0; i < 6; i++) ambient[i] *= light;
+    int16_t* colours = reinterpret_cast<int16_t*>(0x00B7C4C4);  // sky top, sky bottom, sun core, sun glow
+    for (int i = 0; i < 6; i++) colours[i] = int16_t(float(colours[i]) * light + 0.5f);
+    for (int i = 9; i < 12; i++) colours[i] = int16_t(float(colours[i]) * (1 - g_solar.cover) + 0.5f);
+  }
+  const float night = g_set.moon_shadows ? g_night_last : 0;
+  g_shadow_light_on = false;
+  if (night > 0.01f && g_moon_last[2] > 0.03f) {
+    const float w = night * Smooth(0.03f, 0.15f, g_moon_last[2]);
+    const float len = std::sqrt(x * x + y * y + z * z);
+    x = x * (1 - w) + g_moon_last[0] * len * w;
+    y = y * (1 - w) + g_moon_last[1] * len * w;
+    z = z * (1 - w) + g_moon_last[2] * len * w;
+    g_shadow_light[0] = x, g_shadow_light[1] = y, g_shadow_light[2] = z;
+    g_shadow_light_on = true;
+  }
+  if (night > 0.01f) {
+    // (as dark as the moon's light makes them: the time cycle's own night
+    // values aside, often none at all; poles' a little fainter)
+    const float target[3] = {170 * g_moon_light, float(g_shadow_strength[1]), 140 * g_moon_light};
+    for (int i = 0; i < 3; i++)
+      g_shadow_strength[i] = uint16_t(float(g_shadow_strength[i]) * (1 - night) + target[i] * night + 0.5f);
+  }
+  g_shadow_next(x, y, z, a, b, c, d, e, f);
+}
+
+// ---- eyes and a solar eclipse (single player)
+//
+// Staring at the eclipsed sun (the game's, near the middle of the view, the
+// way to it clear) for a few seconds: CJ reacts as to spray in the face (the
+// game's own CTaskSimpleChoking: coughing, rubbing his eyes), loses a little
+// health (never below 25), the health bar flashes. Again and again: a dazzle
+// and an afterimage in the middle of his view and blurred sight (the game's
+// speed blur), longer each time; forgiven after three minutes. Not in a
+// vehicle, a menu, a cutscene, a scripted scene, a fade, indoors, nor in
+// SA-MP / open.mp.
+namespace eyes {
+auto& player = *reinterpret_cast<uint8_t**>(0x00B7CD98);  // CWorld::Players[0].m_pPed
+using TaskNewFn = void*(__cdecl*)(uint32_t);
+using ChokeCtorFn = void*(__thiscall*)(void*, void*, bool);
+using ChokeUpdateFn = void(__thiscall*)(void*, void*, void*, bool);
+using ActiveTaskFn = void*(__thiscall*)(void*);
+using AddPhysFn = void(__thiscall*)(void*, void*, bool);
+using AliveFn = bool(__thiscall*)(void*);
+using LosFn = bool(__cdecl*)(const RwV3d*, const RwV3d*, bool, bool, bool, bool, bool, bool, bool);
+using SpeedFxFn = void(__cdecl*)(float);
+const auto TaskNew = reinterpret_cast<TaskNewFn>(0x0061A5A0);         // CTask::operator new (the task pool)
+const auto ChokeCtor = reinterpret_cast<ChokeCtorFn>(0x006202C0);     // CTaskSimpleChoking(attacker, teargas)
+const auto ChokeUpdate = reinterpret_cast<ChokeUpdateFn>(0x00620660);  // CTaskSimpleChoking::UpdateChoke
+const auto ActiveTask = reinterpret_cast<ActiveTaskFn>(0x00681720);   // CTaskManager::GetActiveTask
+const auto AddPhys = reinterpret_cast<AddPhysFn>(0x00600DC0);         // CPedIntelligence::AddTaskPhysResponse
+const auto Alive = reinterpret_cast<AliveFn>(0x005E0170);             // CPed::IsAlive
+const auto LineClear = reinterpret_cast<LosFn>(0x0056A490);           // CWorld::GetIsLineOfSightClear
+const auto SpeedFx = reinterpret_cast<SpeedFxFn>(0x00700BE0);         // CPostEffects::SetSpeedFXManualSpeedCurrentFrame
+template <class T> T& At(uintptr_t a) { return *reinterpret_cast<T*>(a); }
+
+float stare = 0;              // seconds looking at it (falls back when not)
+int strikes = 0;              // times hurt lately
+uint32_t last_strike = 0;     // when (game ms)
+uint32_t blur_until = 0, blur_from = 0, glare_from = 0, glare_until = 0, flash_until = 0;
+uint32_t los_at = 0;
+bool los_clear = false, flashing = false;
+
+bool Quiet() {  // (times it mustn't happen)
+  return At<uint8_t>(0x00B7CB49) || At<uint8_t>(0x00B7CB48) || At<uint8_t>(0x00BA67A4) ||  // paused, menu
+         At<uint8_t>(0x00B5F851) || At<uint8_t>(0x00B5F852) || At<uint8_t>(0x00B6F065) ||  // cutscene, widescreen
+         At<uint16_t>(0x00B73566) || At<uint8_t>(0x00B6F079) || At<float>(0x00B6FC24) > 0 ||  // controls off, fading
+         At<uint8_t>(0x00A43088) == 1 || At<int32_t>(0x00B72914) != 0 ||                   // replay, indoors
+         At<int32_t>(0x00B7CE74) != 0 || At<void*>(0x00B7CF28) != nullptr;                 // not playing, two players
+}
+
+// The spray reaction, as the game starts it: on foot and free (no attack
+// under way), the task now made to stop, the choke as his physical response.
+void Choke(uint8_t* ped) {
+  uint8_t* intel = At<uint8_t*>(uintptr_t(ped) + 0x47C);
+  if (!intel) return;
+  uint8_t* tm = intel + 4;
+  if (At<void*>(uintptr_t(tm) + 0x14)) return;  // (an attack under way)
+  void* active = ActiveTask(tm);
+  if (!active) return;
+  void** vt = *reinterpret_cast<void***>(active);
+  const int type = reinterpret_cast<int(__thiscall*)(void*)>(vt[4])(active);  // GetTaskType
+  if (type == 0x107) {  // (already choking: longer)
+    ChokeUpdate(active, ped, nullptr, false);
+    return;
+  }
+  if (type != 0) return;  // (not just on foot)
+  if (!reinterpret_cast<bool(__thiscall*)(void*, void*, int, void*)>(vt[6])(active, ped, 1, nullptr)) return;  // MakeAbortable
+  void* task = TaskNew(0x1C);
+  if (!task) return;
+  ChokeCtor(task, nullptr, false);
+  AddPhys(intel, task, true);
+}
+
+void Strike(uint8_t* ped, uint32_t now) {
+  if (now - last_strike > 180000) strikes = 0;  // (forgiven after three minutes)
+  strikes = std::min(strikes + 1, 6);
+  last_strike = now;
+  Choke(ped);
+  float& health = At<float>(uintptr_t(ped) + 0x540);
+  if (!At<uint8_t>(0x0096916D) && health > 25) {  // (not with the infinite-health cheat; never below 25)
+    health = std::max(25.0f, health - std::min(12.0f, 3.0f * float(strikes)));
+    At<uint32_t>(0x00B7CE7C) = now;  // Players[0].m_nLastTimeEnergyLost
+  }
+  int16_t& flash = At<int16_t>(0x00BAB1DC);  // CHud::m_ItemToFlash
+  if (flash == -1) flash = 4, flashing = true, flash_until = now + 1500;
+  glare_from = now, glare_until = now + 4000 + 3000 * uint32_t(strikes - 1);
+  if (strikes >= 2) blur_from = now, blur_until = now + 4000 * uint32_t(strikes);
+}
+
+void Update(const float cam[3], const float fwd[3], const float sun[3], float dt, uint32_t now) {
+  if (flashing && now > flash_until) {
+    if (At<int16_t>(0x00BAB1DC) == 4) At<int16_t>(0x00BAB1DC) = -1;
+    flashing = false;
+  }
+  if (now < blur_until) {  // (the game's speed blur, eased out)
+    const float left = float(blur_until - now) / float(blur_until - blur_from);
+    SpeedFx(0.6f + 0.3f * left);
+  }
+  uint8_t* ped = player;
+  bool looking = false;
+  if (ped && !Quiet() && !(At<uint32_t>(uintptr_t(ped) + 0x46C) & 0x100) && Alive(ped) && g_solar.on &&
+      g_solar.cover > 0.05f && sun[2] > 0.02f) {
+    const float along = fwd[0] * sun[0] + fwd[1] * sun[1] + fwd[2] * sun[2];
+    if (along > 0.985f) {  // (within about 10 degrees of the middle of the view)
+      if (now - los_at > 150) {
+        los_at = now;
+        const RwV3d a = {cam[0], cam[1], cam[2]}, b = {cam[0] + sun[0] * 800, cam[1] + sun[1] * 800, cam[2] + sun[2] * 800};
+        los_clear = LineClear(&a, &b, true, true, false, true, false, true, false);
+      }
+      looking = los_clear;
+    }
+  }
+  stare = looking ? stare + dt : std::max(0.0f, stare - 0.5f * dt);
+  if (stare > 3.5f && now - last_strike > 4000) {
+    Strike(ped, now);
+    stare = 0;
+  }
+}
+
+// The dazzle, then the afterimage: in the middle of the view where the sun
+// was, bright and warm at first, then a faint green spot fading.
+void DrawGlare(uint32_t now) {
+  if (now >= glare_until || !*g_star_texture) return;
+  const float age = float(now - glare_from) / 1000, span = float(glare_until - glare_from) / 1000;
+  const float dazzle = std::max(0.0f, 1 - age / 1.2f), after = (1 - age / span) * std::min(1.0f, age / 0.8f);
+  const float w = float(g_screen_w), h = float(g_screen_h), size = h * (0.10f + 0.02f * float(strikes));
+  RenderState(kRaster, reinterpret_cast<uintptr_t>(*g_star_texture));
+  RenderState(kZTest, 0);
+  RenderState(kZWrite, 0);
+  RenderState(kVertexAlpha, 1);
+  RenderState(kSrcBlend, kBlendOne);
+  RenderState(kDestBlend, kBlendOne);
+  g_sprite_flag = 0;
+  InitSpriteBuffer();
+  auto c8 = [](float x) { return uint8_t(std::clamp(x, 0.0f, 1.0f) * 255); };
+  if (dazzle > 0)
+    RenderBufferedOneXLUSprite(w * 0.5f, h * 0.5f, 1, size * 1.6f, size * 1.6f, c8(dazzle), c8(dazzle * 0.95f),
+                               c8(dazzle * 0.8f), 255, 1, 255);
+  if (after > 0)
+    RenderBufferedOneXLUSprite(w * 0.5f, h * 0.5f, 1, size, size, c8(0.10f * after), c8(0.28f * after),
+                               c8(0.16f * after), 255, 1, 255);
+  FlushSpriteBuffer();
+}
+}  // namespace eyes
+
+// After the game's coronas (CCoronas::Render, 0x6FAEC0, its one call), the
+// sun among them: in a solar eclipse the moon over it, a disc the sky's
+// colour where the sun is (the game's sun, wherever the game has it: the
+// moon placed against it as it really is against the real one, to its
+// size), leaving the uncovered part: a crescent, a ring.
+constexpr uintptr_t kCoronasCall = 0x0053E18E;
+using VoidFn = void(__cdecl*)();
+VoidFn g_coronas_next = nullptr;
+uint32_t g_eyes_ms = 0;
+void __cdecl CoronasHook() {
+  g_coronas_next();
+  g_coronas_calls++;
+  if (g_set.eclipse_eyes && !g_multiplayer) {
+    const uint32_t now = g_time_ms;
+    const float dt = g_eyes_ms && now > g_eyes_ms ? std::min(float(now - g_eyes_ms) / 1000, 0.25f) : 0;
+    g_eyes_ms = now;
+    float cam[3], fwd[3], sun[3];
+    Camera(cam, fwd);
+    for (int k = 0; k < 3; k++) sun[k] = g_sun_dirs[3 * (g_sun_index & 15) + k];
+    Normalize(sun);
+    eyes::Update(cam, fwd, sun, dt, now);
+    eyes::DrawGlare(now);
+    if (g_set.debug) {
+      static uint32_t last = 0;
+      if (now - last > 2000) {
+        last = now;
+        char line[200];
+        std::snprintf(line, sizeof line, "NightSky eyes: looking %.3f clear %d stare %.1f strikes %d quiet %d\n",
+                      fwd[0] * sun[0] + fwd[1] * sun[1] + fwd[2] * sun[2], int(eyes::los_clear), eyes::stare,
+                      eyes::strikes, int(eyes::Quiet()));
+        OutputDebugStringA(line);
+      }
+    }
+  }
+  if (!g_solar.on) return;
+  float s[3];
+  for (int k = 0; k < 3; k++) s[k] = g_sun_dirs[3 * (g_sun_index & 15) + k];
+  Normalize(s);
+  if (s[2] < -0.1f) return;
+  float cam[3], fwd[3];
+  Camera(cam, fwd);
+  // Drawn over what is there (no depth test: at the far distance it lost to
+  // the depth buffer and never showed), so only while the sun itself is in
+  // view: the line to it clear of buildings, objects and vehicles (checked
+  // every 150 ms), as the game's own sun glow fades when it isn't.
+  static uint32_t sun_los_at = 0;
+  static bool sun_clear = true;
+  if (g_time_ms - sun_los_at > 150 || g_time_ms < sun_los_at) {
+    sun_los_at = g_time_ms;
+    const RwV3d a = {cam[0], cam[1], cam[2]}, b = {cam[0] + s[0] * 800, cam[1] + s[1] * 800, cam[2] + s[2] * 800};
+    sun_clear = eyes::LineClear(&a, &b, true, true, false, true, false, true, false);
+  }
+  if (!sun_clear) return;
+  const float away = *reinterpret_cast<const float*>(0x00C3EF9C) * 0.95f;  // (where the game puts its sun)
+  const float size = *reinterpret_cast<const float*>(0x00B7C4DC);         // its m_fSunSize
+  const float core = size * 2.7335f * 0.45f;  // (the bright disc in its corona, world units out there)
+  float right[3] = {s[1], -s[0], 0};
+  Normalize(right);
+  const float up[3] = {right[1] * s[2] - right[2] * s[1], right[2] * s[0] - right[0] * s[2],
+                       right[0] * s[1] - right[1] * s[0]};
+  float at[3];
+  for (int k = 0; k < 3; k++) at[k] = cam[k] + s[k] * away + (right[k] * g_solar.x + up[k] * g_solar.y) * core;
+  const float r = core * g_solar.ratio;
+  // The sky's colour at the sun's height (the game's sky: bottom to top).
+  const int16_t* sky = reinterpret_cast<const int16_t*>(0x00B7C4C4);
+  const float t = Clamp01(s[2] * 2);
+  auto ch = [&](int i) { return uint32_t(std::clamp(int(float(sky[3 + i]) * (1 - t) + float(sky[i]) * t), 0, 255)); };
+  const uint32_t colour = g_set.debug ? 0xFFFF0000u : 0xFF000000u | ch(0) << 16 | ch(1) << 8 | ch(2);  // (Debug: red)
+  constexpr int kSegs = 32;
+  Im3DVertex v[kSegs + 1];
+  uint16_t idx[kSegs * 3];
+  v[0] = {};
+  v[0].x = at[0], v[0].y = at[1], v[0].z = at[2], v[0].colour = colour;
+  for (int i = 0; i < kSegs; i++) {
+    const float a = 6.2831853f * float(i) / kSegs;
+    Im3DVertex& x = v[1 + i];
+    x = {};
+    x.x = at[0] + (right[0] * std::cos(a) + up[0] * std::sin(a)) * r;
+    x.y = at[1] + (right[1] * std::cos(a) + up[1] * std::sin(a)) * r;
+    x.z = at[2] + (right[2] * std::cos(a) + up[2] * std::sin(a)) * r;
+    x.colour = colour;
+    idx[3 * i] = 0, idx[3 * i + 1] = uint16_t(1 + i), idx[3 * i + 2] = uint16_t(1 + (i + 1) % kSegs);
+  }
+  const uintptr_t was[] = {GetRenderState(kFog), GetRenderState(kCull)};
+  RenderState(kRaster, 0);
+  RenderState(kZTest, 0);
+  RenderState(kZWrite, 0);
+  RenderState(kVertexAlpha, 0);
+  RenderState(kFog, 0);
+  RenderState(kCull, kCullNone);
+  if (Im3DTransform(v, uint32_t(std::size(v)), nullptr, kIm3DFlags)) {
+    Im3DRenderIndexed(kTriList, idx, int(std::size(idx)));
+    Im3DEnd();
+  }
+  RenderState(kFog, was[0]);
+  RenderState(kCull, was[1]);
+}
+
+void __cdecl RealTimeShadowHook(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g) {
+  if (!g_shadow_light_on) return g_rt_shadow_next(a, b, c, d, e, f, g);
+  float* sun = g_sun_dirs + 3 * (g_sun_index & 15);
+  const float was[3] = {sun[0], sun[1], sun[2]};
+  sun[0] = g_shadow_light[0], sun[1] = g_shadow_light[1], sun[2] = g_shadow_light[2];
+  g_rt_shadow_next(a, b, c, d, e, f, g);
+  sun[0] = was[0], sun[1] = was[1], sun[2] = was[2];
 }
 
 // ---- hooking
@@ -902,6 +1729,18 @@ void Install() {
   g_star_next[1] = reinterpret_cast<CalcScreenCoorsFn>(CallTarget(kStarCalls[1]));
   Redirect(kStarCalls[0], reinterpret_cast<void*>(&StarCoorsHook<0>));
   Redirect(kStarCalls[1], reinterpret_cast<void*>(&StarCoorsHook<1>));
+  if (uintptr_t to = CallTarget(kShadowCall)) {
+    g_shadow_next = reinterpret_cast<ShadowFn>(to);
+    Redirect(kShadowCall, reinterpret_cast<void*>(&ShadowHook));
+  }
+  if (uintptr_t to = CallTarget(kCoronasCall)) {
+    g_coronas_next = reinterpret_cast<VoidFn>(to);
+    Redirect(kCoronasCall, reinterpret_cast<void*>(&CoronasHook));
+  }
+  if (uintptr_t to = CallTarget(kRealTimeShadowCall)) {
+    g_rt_shadow_next = reinterpret_cast<RealTimeShadowFn>(to);
+    Redirect(kRealTimeShadowCall, reinterpret_cast<void*>(&RealTimeShadowHook));
+  }
 }
 
 }  // namespace

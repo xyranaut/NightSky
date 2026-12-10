@@ -45,6 +45,27 @@ void Planets(double jd, PlanetSeen out[kPlanets]);
 // about a tenth of a degree) and its age through the month: 0 new, 0.25
 // first quarter, 0.5 full, 0.75 last quarter.
 void Moon(double jd, Vec3* dir, double* age);
+// The sun's direction (of the date, geocentric), as the moon's terms have it.
+Vec3 Sun(double jd);
+// Ecliptic (degrees) to an equatorial direction, at an obliquity (degrees).
+Vec3 FromEcliptic(double lambda, double beta, double obliquity);
+// The moon's ecliptic longitude and latitude, and the sun's longitude
+// (degrees, of the date).
+void MoonSun(double jd, double* lambda, double* beta, double* sun);
+// The moon's distance from the earth's middle (km; its main terms, about
+// 100 km) and the sun's (astronomical units).
+double MoonDistanceKm(double jd);
+double SunDistanceAu(double jd);
+// Their radii as seen (degrees) at those distances.
+double MoonRadiusDeg(double km);
+double SunRadiusDeg(double au);
+// The earth's shadow where the moon is: the umbra's and penumbra's radii
+// (degrees, round the point opposite the sun, as from the earth's middle).
+void EarthShadow(double jd, double* umbra, double* penumbra);
+// The light on a point of the moon `gap` degrees from the shadow's middle
+// (1 outside it): its brightness, and per colour in rgb (deep in the umbra
+// dim red, from sunlight bent through the earth's air).
+double EclipseLight(double gap, double umbra, double penumbra, double rgb[3]);
 // How much of the moon is lit (0 new, 1 full), from its age.
 double MoonLit(double age);
 // How much light the moon keeps in the earth's shadow: 1 outside it, a

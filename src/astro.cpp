@@ -1,5 +1,7 @@
 #include "astro.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cmath>
 
 namespace nightsky {
@@ -26,13 +28,6 @@ int Sunday(int year, int month, int n) {
   int last = kDays[month - 1];
   if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) last = 29;
   return last - Weekday(year, month, last);
-}
-
-// Ecliptic (degrees) to an equatorial direction, at an obliquity (degrees).
-Vec3 FromEcliptic(double lambda, double beta, double obliquity) {
-  const double e = obliquity * kDeg, l = lambda * kDeg, b = beta * kDeg;
-  const double x = std::cos(b) * std::cos(l), y = std::cos(b) * std::sin(l), z = std::sin(b);
-  return {x, y * std::cos(e) - z * std::sin(e), y * std::sin(e) + z * std::cos(e)};
 }
 
 struct Elements {
@@ -79,6 +74,14 @@ Vec3 Heliocentric(const Elements& el, double t) {
 }
 
 }  // namespace
+
+// Ecliptic (degrees) to an equatorial direction, at an obliquity (degrees).
+Vec3 FromEcliptic(double lambda, double beta, double obliquity) {
+  const double e = obliquity * kDeg, l = lambda * kDeg, b = beta * kDeg;
+  const double x = std::cos(b) * std::cos(l), y = std::cos(b) * std::sin(l), z = std::sin(b);
+  return {x, y * std::cos(e) - z * std::sin(e), y * std::sin(e) + z * std::cos(e)};
+}
+
 
 double JulianDay(int year, int month, double day) {
   if (month <= 2) {
@@ -168,35 +171,165 @@ void Planets(double jd, PlanetSeen out[kPlanets]) {
   }
 }
 
-// The moon's ecliptic longitude and latitude, and the sun's longitude
-// (degrees, of the date).
+// The moon: ELP-2000/82's main periodic terms as Meeus gives them
+// (Astronomical Algorithms, chapter 47: about 10 arcseconds, 0.003 degrees,
+// enough for eclipses to the minute). Each row: the multiples of D, M, M'
+// and F; the longitude's sine coefficient and the distance's cosine one
+// (millionths of a degree, metres) or the latitude's sine one.
+struct LunarTerm {
+  int8_t d, m, mp, f;
+  int32_t a, b;
+};
+constexpr LunarTerm kLunarLR[] = {
+    {0, 0, 1, 0, 6288774, -20905355}, {2, 0, -1, 0, 1274027, -3699111}, {2, 0, 0, 0, 658314, -2955968},
+    {0, 0, 2, 0, 213618, -569925},    {0, 1, 0, 0, -185116, 48888},     {0, 0, 0, 2, -114332, -3149},
+    {2, 0, -2, 0, 58793, 246158},     {2, -1, -1, 0, 57066, -152138},   {2, 0, 1, 0, 53322, -170733},
+    {2, -1, 0, 0, 45758, -204586},    {0, 1, -1, 0, -40923, -129620},   {1, 0, 0, 0, -34720, 108743},
+    {0, 1, 1, 0, -30383, 104755},     {2, 0, 0, -2, 15327, 10321},      {0, 0, 1, 2, -12528, 0},
+    {0, 0, 1, -2, 10980, 79661},      {4, 0, -1, 0, 10675, -34782},     {0, 0, 3, 0, 10034, -23210},
+    {4, 0, -2, 0, 8548, -21636},      {2, 1, -1, 0, -7888, 24208},      {2, 1, 0, 0, -6766, 30824},
+    {1, 0, -1, 0, -5163, -8379},      {1, 1, 0, 0, 4987, -16675},       {2, -1, 1, 0, 4036, -12831},
+    {2, 0, 2, 0, 3994, -10445},       {4, 0, 0, 0, 3861, -11650},       {2, 0, -3, 0, 3665, 14403},
+    {0, 1, -2, 0, -2689, -7003},      {2, 0, -1, 2, -2602, 0},          {2, -1, -2, 0, 2390, 10056},
+    {1, 0, 1, 0, -2348, 6322},        {2, -2, 0, 0, 2236, -9884},       {0, 1, 2, 0, -2120, 5751},
+    {0, 2, 0, 0, -2069, 0},           {2, -2, -1, 0, 2048, -4950},      {2, 0, 1, -2, -1773, 4130},
+    {2, 0, 0, 2, -1595, 0},           {4, -1, -1, 0, 1215, -3958},      {0, 0, 2, 2, -1110, 0},
+    {3, 0, -1, 0, -892, 3258},        {2, 1, 1, 0, -810, 2616},         {4, -1, -2, 0, 759, -1897},
+    {0, 2, -1, 0, -713, -2117},       {2, 2, -1, 0, -700, 2354},        {2, 1, -2, 0, 691, 0},
+    {2, -1, 0, -2, 596, 0},           {4, 0, 1, 0, 549, -1423},         {0, 0, 4, 0, 537, -1117},
+    {4, -1, 0, 0, 520, -1571},        {1, 0, -2, 0, -487, -1739},       {2, 1, 0, -2, -399, 0},
+    {0, 0, 2, -2, -381, -4421},       {1, 1, 1, 0, 351, 0},             {3, 0, -2, 0, -340, 0},
+    {4, 0, -3, 0, 330, 0},            {2, -1, 2, 0, 327, 0},            {0, 2, 1, 0, -323, 1165},
+    {1, 1, -1, 0, 299, 0},            {2, 0, 3, 0, 294, 0},             {2, 0, -1, -2, 0, 8752},
+};
+constexpr LunarTerm kLunarB[] = {
+    {0, 0, 0, 1, 5128122, 0}, {0, 0, 1, 1, 280602, 0},   {0, 0, 1, -1, 277693, 0}, {2, 0, 0, -1, 173237, 0},
+    {2, 0, -1, 1, 55413, 0},  {2, 0, -1, -1, 46271, 0},  {2, 0, 0, 1, 32573, 0},   {0, 0, 2, 1, 17198, 0},
+    {2, 0, 1, -1, 9266, 0},   {0, 0, 2, -1, 8822, 0},    {2, -1, 0, -1, 8216, 0},  {2, 0, -2, -1, 4324, 0},
+    {2, 0, 1, 1, 4200, 0},    {2, 1, 0, -1, -3359, 0},   {2, -1, -1, 1, 2463, 0},  {2, -1, 0, 1, 2211, 0},
+    {2, -1, -1, -1, 2065, 0}, {0, 1, -1, -1, -1870, 0},  {4, 0, -1, -1, 1828, 0},  {0, 1, 0, 1, -1794, 0},
+    {0, 0, 0, 3, -1749, 0},   {0, 1, -1, 1, -1565, 0},   {1, 0, 0, 1, -1491, 0},   {0, 1, 1, 1, -1475, 0},
+    {0, 1, 1, -1, -1410, 0},  {0, 1, 0, -1, -1344, 0},   {1, 0, 0, -1, -1335, 0},  {0, 0, 3, 1, 1107, 0},
+    {4, 0, 0, -1, 1021, 0},   {4, 0, -1, 1, 833, 0},     {0, 0, 1, -3, 777, 0},    {4, 0, -2, 1, 671, 0},
+    {2, 0, 0, -3, 607, 0},    {2, 0, 2, -1, 596, 0},     {2, -1, 1, -1, 491, 0},   {2, 0, -2, 1, -451, 0},
+    {0, 0, 3, -1, 439, 0},    {2, 0, 2, 1, 422, 0},      {2, 0, -3, -1, 421, 0},   {2, 1, -1, 1, -366, 0},
+    {2, 1, 0, 1, -351, 0},    {4, 0, 0, 1, 331, 0},      {2, -1, 1, 1, 315, 0},    {2, -2, 0, -1, 302, 0},
+    {0, 0, 1, 3, -283, 0},    {2, 1, 1, -1, -229, 0},    {1, 1, 0, -1, 223, 0},    {1, 1, 0, 1, 223, 0},
+    {0, 1, -2, -1, -220, 0},  {2, 1, -1, -1, -220, 0},   {1, 0, 1, 1, -185, 0},    {2, -1, -2, -1, 181, 0},
+    {0, 1, 2, 1, -177, 0},    {4, 0, -2, -1, 176, 0},    {4, -1, -1, -1, 166, 0},  {1, 0, 1, -1, -164, 0},
+    {4, 0, 1, -1, 132, 0},    {1, 0, -1, -1, -119, 0},   {4, -1, 0, -1, 115, 0},   {2, -2, 0, 1, 107, 0},
+};
+
+struct LunarNow {
+  double lambda, beta, km;  // of the date's equinox (geometric), degrees and km
+};
+LunarNow Lunar(double jd) {
+  const double t = (jd - 2451545.0) / 36525, t2 = t * t, t3 = t2 * t, t4 = t3 * t;
+  const double lp = 218.3164477 + 481267.88123421 * t - 0.0015786 * t2 + t3 / 538841 - t4 / 65194000;
+  const double d = (297.8501921 + 445267.1114034 * t - 0.0018819 * t2 + t3 / 545868 - t4 / 113065000) * kDeg;
+  const double m = (357.5291092 + 35999.0502909 * t - 0.0001536 * t2 + t3 / 24490000) * kDeg;
+  const double mp = (134.9633964 + 477198.8675055 * t + 0.0087414 * t2 + t3 / 69699 - t4 / 14712000) * kDeg;
+  const double f = (93.2720950 + 483202.0175233 * t - 0.0036539 * t2 - t3 / 3526000 + t4 / 863310000) * kDeg;
+  const double e = 1 - 0.002516 * t - 0.0000074 * t2;  // (the earth's orbit's shrinking eccentricity)
+  double sl = 0, sr = 0, sb = 0;
+  for (const LunarTerm& k : kLunarLR) {
+    const double arg = k.d * d + k.m * m + k.mp * mp + k.f * f;
+    const double ef = k.m == 0 ? 1 : (k.m == 1 || k.m == -1) ? e : e * e;
+    sl += k.a * ef * std::sin(arg);
+    sr += k.b * ef * std::cos(arg);
+  }
+  for (const LunarTerm& k : kLunarB) {
+    const double ef = k.m == 0 ? 1 : (k.m == 1 || k.m == -1) ? e : e * e;
+    sb += k.a * ef * std::sin(k.d * d + k.m * m + k.mp * mp + k.f * f);
+  }
+  const double a1 = (119.75 + 131.849 * t) * kDeg, a2 = (53.09 + 479264.290 * t) * kDeg;
+  const double a3 = (313.45 + 481266.484 * t) * kDeg, lpr = lp * kDeg;
+  sl += 3958 * std::sin(a1) + 1962 * std::sin(lpr - f) + 318 * std::sin(a2);
+  sb += -2235 * std::sin(lpr) + 382 * std::sin(a3) + 175 * std::sin(a1 - f) + 175 * std::sin(a1 + f) +
+        127 * std::sin(lpr - mp) - 115 * std::sin(lpr + mp);
+  return {Wrap360(lp + sl / 1e6), sb / 1e6, 385000.56 + sr / 1000};
+}
+
+// The sun's apparent longitude (degrees, of the date; aberration in) and
+// distance (AU): Meeus chapter 25, about 0.01 degrees.
+void Solar(double jd, double* lon, double* au) {
+  const double t = (jd - 2451545.0) / 36525;
+  const double l0 = 280.46646 + 36000.76983 * t + 0.0003032 * t * t;
+  const double m = (357.52911 + 35999.05029 * t - 0.0001537 * t * t) * kDeg;
+  const double c = (1.914602 - 0.004817 * t - 0.000014 * t * t) * std::sin(m) +
+                   (0.019993 - 0.000101 * t) * std::sin(2 * m) + 0.000289 * std::sin(3 * m);
+  const double e = 0.016708634 - 0.000042037 * t;
+  const double nu = m + c * kDeg;
+  *au = 1.000001018 * (1 - e * e) / (1 + e * std::cos(nu));
+  *lon = Wrap360(l0 + c - 0.00569);
+}
+
 void MoonSun(double jd, double* lambda, double* beta, double* sun) {
-  const double d = jd - 2451545.0;
-  const double l = 218.316 + 13.176396 * d, m = (134.963 + 13.064993 * d) * kDeg;
-  const double f = (93.272 + 13.229350 * d) * kDeg, dd = (297.850 + 12.190749 * d) * kDeg;
-  const double ms = (357.529 + 0.98560028 * d) * kDeg;
-  *lambda = l + 6.289 * std::sin(m) + 1.274 * std::sin(2 * dd - m) + 0.658 * std::sin(2 * dd) -
-            0.186 * std::sin(ms) - 0.059 * std::sin(2 * dd - 2 * m) - 0.057 * std::sin(2 * dd - ms - m) +
-            0.053 * std::sin(2 * dd + m) - 0.046 * std::sin(2 * dd - ms) - 0.041 * std::sin(m - ms) -
-            0.035 * std::sin(dd) + 0.031 * std::sin(m + ms);
-  *beta = 5.128 * std::sin(f) + 0.281 * std::sin(m + f) + 0.278 * std::sin(m - f) + 0.173 * std::sin(2 * dd - f);
-  *sun = 280.459 + 0.98564736 * d + 1.915 * std::sin(ms) + 0.020 * std::sin(2 * ms);
+  const LunarNow l = Lunar(jd);
+  double au;
+  Solar(jd, sun, &au);
+  *lambda = l.lambda, *beta = l.beta;
+}
+
+Vec3 Sun(double jd) {
+  double lambda, beta, sun;
+  MoonSun(jd, &lambda, &beta, &sun);
+  return FromEcliptic(sun, 0, 23.43929 - 0.01300417 * (jd - 2451545.0) / 36525);
 }
 
 double MoonLit(double age) { return 0.5 * (1 - std::cos(2 * kPi * age)); }
 
+double MoonDistanceKm(double jd) { return Lunar(jd).km; }
+
+double SunDistanceAu(double jd) {
+  double lon, au;
+  Solar(jd, &lon, &au);
+  return au;
+}
+
+double MoonRadiusDeg(double km) { return std::asin(1737.4 / km) / kDeg; }
+double SunRadiusDeg(double au) { return 0.266563 / au; }
+
+void EarthShadow(double jd, double* umbra, double* penumbra) {
+  // (from the earth's middle, at the moon's distance: the moon's parallax and
+  // the sun's, less or plus the sun's radius; the air widens both 2%)
+  const double km = MoonDistanceKm(jd), au = SunDistanceAu(jd);
+  const double pm = std::asin(6378.14 / km) / kDeg, ps = 8.794 / 3600 / au, ss = SunRadiusDeg(au);
+  *umbra = 1.02 * (pm + ps - ss);
+  *penumbra = 1.02 * (pm + ps + ss);
+}
+
+double EclipseLight(double gap, double umbra, double penumbra, double rgb[3]) {
+  // (the penumbra: the part of the sun still seen from there; the umbra: only
+  // the light bent through the earth's air, sunsets' red, brighter toward its
+  // edge)
+  const double sun = std::clamp((gap - umbra) / (penumbra - umbra), 0.0, 1.0);
+  const double seen = sun * sun * (3 - 2 * sun);
+  const double edge = std::clamp(gap / umbra, 0.0, 1.0);
+  const double red[3] = {0.050, 0.016, 0.006};
+  // (rgb as the eye sees it, which compresses light: a sliver at a third of
+  // the full moon's still looks bright beside the umbra's red; the return,
+  // the light itself, for how much it lights the sky)
+  for (int k = 0; k < 3; k++) rgb[k] = std::pow(seen + (1 - seen) * red[k] * (0.4 + 1.6 * edge * edge), 0.45);
+  return seen + (1 - seen) * 0.02 * (0.4 + 1.6 * edge * edge);
+}
+
 double MoonEclipse(double jd) {
   double lambda, beta, sun;
   MoonSun(jd, &lambda, &beta, &sun);
-  // Its distance from the shadow's middle (opposite the sun), degrees;
-  // the umbra about 0.70 degrees across from the middle, the penumbra 1.25,
-  // the moon 0.26 itself.
+  // The moon's middle's distance from the shadow's middle (opposite the
+  // sun), degrees; its light averaged over the disc (its middle and six
+  // points round it).
   const double dl = Wrap360(lambda - sun) - 180;
-  const double gap = std::sqrt(dl * dl + beta * beta);
-  if (gap > 1.25 + 0.26) return 1;
-  if (gap > 0.70 + 0.26) return 1 - 0.25 * (1.51 - gap) / 0.55;  // the penumbra: a little dimmer
-  if (gap > 0.70 - 0.26) return 0.75 - 0.70 * (0.96 - gap) / 0.52;  // going in
-  return 0.05;  // deep in the umbra
+  double umbra, penumbra, rgb[3];
+  EarthShadow(jd, &umbra, &penumbra);
+  const double r = MoonRadiusDeg(MoonDistanceKm(jd)) * 0.65;
+  double sum = EclipseLight(std::sqrt(dl * dl + beta * beta), umbra, penumbra, rgb);
+  for (int i = 0; i < 6; i++) {
+    const double a = i * kPi / 3, x = dl + r * std::cos(a), y = beta + r * std::sin(a);
+    sum += EclipseLight(std::sqrt(x * x + y * y), umbra, penumbra, rgb);
+  }
+  return sum / 7;
 }
 
 void Moon(double jd, Vec3* dir, double* age) {
