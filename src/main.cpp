@@ -14,8 +14,7 @@
 //  - the Milky Way where the sky is dark enough (the desert, the country,
 //    not the cities), across the sky as it lies, its bright middle in
 //    Sagittarius and the dark rift through Aquila and Cygnus;
-//  - the moon where it is, rising and setting as it does, in its phase,
-//    dimmed in a lunar eclipse on the real dates (9 December 1992);
+//  - the moon where it is, rising and setting as it does, in its phase;
 //  - meteors: now and then one, and the year's showers on their nights
 //    (the Perseids, the Geminids and the rest), from their radiants.
 //
@@ -83,7 +82,6 @@ auto& g_cloud = *reinterpret_cast<float*>(0x00C81304);
 auto& g_area = *reinterpret_cast<int32_t*>(0x00B72914);  // CGame::currArea: 0 outside
 auto& g_rw_engine = *reinterpret_cast<uint8_t**>(0x00C97B24);  // RwEngineInstance
 auto& g_screen_h = *reinterpret_cast<int32_t*>(0x00C17048);     // RsGlobal.maximumHeight
-auto& g_screen_w = *reinterpret_cast<int32_t*>(0x00C17044);     // RsGlobal.maximumWidth
 auto& g_star_texture = *reinterpret_cast<void***>(0x00C3E000);  // gpCoronaTexture[0]
 auto& g_sprite_flag = *reinterpret_cast<uint8_t*>(0x00C3E030);
 
@@ -172,9 +170,6 @@ struct Settings {
   bool hd = true;  // Style: HD (NASA's Milky Way, sharp stars) or SA (the game's own sprites)
   float moon_size = 2.0f;  // HD's moon, times its real size
   float meteor_test = 0;   // [Test] Meteors: so many a minute, whatever the night (pictures)
-  bool debug = false;      // [Test] Debug: the eclipse's sums in the log every 2 s
-  bool eclipse_eyes = true;  // staring at a solar eclipse hurts the eyes (single player)
-  bool eclipse_notice = true;  // a day with an eclipse: a brief help box saying when, kept in the Brief (single player)
   bool moon_shadows = true;  // at night the shadows the moon casts
   DateMode date = DateMode::Story;
   int year = 1992, month = 1, day = 1;  // Fixed's date; Story's start
@@ -207,11 +202,8 @@ void ReadSettings(HMODULE self) {
   std::memcpy(g_txd_path, path, sizeof g_txd_path);
   if (char* dot = std::strrchr(g_txd_path, '.')) std::memcpy(dot, ".txd", 5);
   g_set.moon_shadows = on("MoonShadows", true);
-  g_set.eclipse_eyes = on("EclipseEyes", true);
-  g_set.eclipse_notice = on("EclipseNotice", true);
   GetPrivateProfileStringA("Test", "Meteors", "0", text, sizeof text, path);
   g_set.meteor_test = std::clamp(float(std::atof(text)), 0.0f, 600.0f);
-  g_set.debug = GetPrivateProfileIntA("Test", "Debug", 0, path) != 0;
   GetPrivateProfileStringA("NightSky", "MoonSize", "2.0", text, sizeof text, path);
   g_set.moon_size = std::clamp(float(std::atof(text)), 0.5f, 4.0f);
   GetPrivateProfileStringA("NightSky", "Brightness", "1.0", text, sizeof text, path);
@@ -676,16 +668,13 @@ void Normalize(float v[3]) {
   for (int k = 0; k < 3; k++) v[k] /= n;
 }
 
-// Where the moon is in the sky (east, north, up), its age and how much light
-// it keeps (an eclipse).
+// Where the moon is in the sky (east, north, up), and its age.
 struct MoonNow {
   float d[3];      // as seen from here (east, north, up)
-  float geo[3];    // as from the earth's middle (its shadow's frame)
+  float geo[3];    // as from the earth's middle
   float radius;    // as seen from here, radians
-  double age, eclipse;
-  double umbra, penumbra;  // the earth's shadow's radii where it is, degrees
+  double age;
 };
-void EclipseNotice(double lat, double lon, float minutes);  // (below, after the eyes)
 MoonNow MoonAt(const Moment& m) {
   MoonNow n;
   Vec3 dir;
@@ -700,48 +689,7 @@ MoonNow MoonAt(const Moment& m) {
   const double seen = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
   for (int k = 0; k < 3; k++) n.d[k] = float(t[k] / seen);
   n.radius = float(MoonRadiusDeg(seen) * kDeg);
-  n.eclipse = MoonEclipse(m.jd);
-  EarthShadow(m.jd, &n.umbra, &n.penumbra);
   return n;
-}
-
-// A solar eclipse as seen from here (the moon over the sun): where the
-// moon's middle is from the sun's, in the sun's radii, to the right and up
-// as one faces the sun; how big the moon is against it; how much of the sun
-// it covers.
-struct SolarNow {
-  bool on = false;
-  float x = 0, y = 0, ratio = 1, cover = 0;
-};
-SolarNow g_solar;
-int g_coronas_calls = 0;  // (the coronas hook's calls: [Test] Debug)
-
-// How much of a circle of radius 1 one of radius r covers, their middles d apart.
-float CircleCover(float d, float r) {
-  if (d >= 1 + r) return 0;
-  if (d <= std::fabs(1 - r)) return std::min(1.0f, r * r);
-  const float a = r * r * std::acos(std::clamp((d * d + r * r - 1) / (2 * d * r), -1.0f, 1.0f)) +
-                  std::acos(std::clamp((d * d + 1 - r * r) / (2 * d), -1.0f, 1.0f)) -
-                  0.5f * std::sqrt(std::max(0.0f, (-d + r + 1) * (d + r - 1) * (d - r + 1) * (d + r + 1)));
-  return a / float(kPi);
-}
-
-SolarNow SolarAt(const Moment& m, const MoonNow& moon, const float sun[3]) {
-  SolarNow e;
-  const float rs = float(SunRadiusDeg(SunDistanceAu(m.jd)) * kDeg);
-  const float sep = std::acos(std::clamp(moon.d[0] * sun[0] + moon.d[1] * sun[1] + moon.d[2] * sun[2], -1.0f, 1.0f));
-  if (sep >= rs + moon.radius) return e;  // (on the game's sun, wherever that is: the whole eclipse)
-  float right[3] = {sun[1], -sun[0], 0};  // (sun x up)
-  Normalize(right);
-  const float up[3] = {right[1] * sun[2] - right[2] * sun[1], right[2] * sun[0] - right[0] * sun[2],
-                       right[0] * sun[1] - right[1] * sun[0]};
-  float off[3];
-  for (int k = 0; k < 3; k++) off[k] = moon.d[k] - sun[k];
-  e.on = true;
-  e.x = Dot(off, right) / rs, e.y = Dot(off, up) / rs;
-  e.ratio = moon.radius / rs;
-  e.cover = CircleCover(std::sqrt(e.x * e.x + e.y * e.y), e.ratio);
-  return e;
 }
 
 void PlaceMoon(const Moment& m, const MoonNow& moon) {
@@ -749,7 +697,7 @@ void PlaceMoon(const Moment& m, const MoonNow& moon) {
   const float* d = moon.d;
   // The game's moon is as bright as 220 less the minutes from 03:40 (at most
   // 220), times what fog and cloud leave: the time that gives this brightness.
-  const int bright = int(220 * m.night * Smooth(-0.01f, 0.1f, d[2]) * float(moon.eclipse));
+  const int bright = int(220 * m.night * Smooth(-0.01f, 0.1f, d[2]));
   if (bright >= 2 && float(bright) * m.clear >= 2) {
     for (int i = 0; i < 3; i++) (&g_moon_at.x)[i] = m.cam[i] + d[i] * kDistance;
     g_was_seconds = g_seconds, g_was_minutes = g_minutes, g_was_hours = g_hours;
@@ -794,7 +742,7 @@ void DrawMoonHd(const Moment& m, const MoonNow& moon, const float sun[3]) {
   const float low = 1 - Smooth(0.0f, 0.35f, d[2]);
   const float air = std::pow(10.0f, -0.4f * m.extinction * (std::min(1 / (std::max(d[2], 0.0f) + 0.025f), 12.0f) - 1));
   const float seen = m.clear * Smooth(-0.03f, 0.02f, d[2]);
-  const float k = (0.45f + 0.55f * m.night) * air * seen * float(moon.eclipse);  // (its glow: faint in the day)
+  const float k = (0.45f + 0.55f * m.night) * air * seen;  // (its glow: faint in the day)
   // The disc: as bright in twilight as at night, the air low down mostly
   // reddening it; over a bright sky that shows through, pale (cover).
   const float kd = std::sqrt(std::sqrt(air)) * seen * (1 + 0.25f * (1 - m.night)), cover = 0.4f + 0.6f * m.night;
@@ -803,10 +751,6 @@ void DrawMoonHd(const Moment& m, const MoonNow& moon, const float sun[3]) {
   // crescent, hardly there by the quarter, lost in a twilit sky.
   const float earthshine = 0.2f * (1 - lit_part) * (1 - lit_part) * (1 - lit_part) * m.night * m.night;
   const float r = std::tan(moon.radius * g_set.moon_size) * kDistance;
-  // In a lunar eclipse each point as deep in the earth's shadow as it is (from
-  // the earth's middle: the moon's place there, the shadow opposite the sun).
-  const bool shadowed = moon.eclipse < 0.999;
-  const float geo_r = std::tan(moon.radius);
   RwV3d at = {m.cam[0] + d[0] * kDistance, m.cam[1] + d[1] * kDistance, m.cam[2] + d[2] * kDistance};
   // The glow round it first: the air it lights in front of it, a smooth haze
   // (no core: it lies over its dark part as evenly as round it), as bright as
@@ -884,14 +828,6 @@ void DrawMoonHd(const Moment& m, const MoonNow& moon, const float sun[3]) {
     float n[3];
     for (int q = 0; q < 3; q++) n[q] = u * west[q] + vv * north[q] - z * d[q];
     const float sunlit = Smooth(-0.04f, 0.10f, n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2]);
-    double ecl[3] = {1, 1, 1};
-    if (shadowed && !ashen) {
-      float p[3];
-      for (int q = 0; q < 3; q++) p[q] = moon.geo[q] + (u * west[q] + vv * north[q]) * geo_r;
-      Normalize(p);
-      const double gap = std::acos(std::clamp(-Dot(p, sun), -1.0f, 1.0f)) / kDeg;
-      EclipseLight(gap, moon.umbra, moon.penumbra, ecl);
-    }
     // (the sunlit part premultiplied: its light, plus the sky through what isn't covered)
     // (low down and in twilight brighter still, against a brighter sky: as the
     // eye sees a low crescent at dawn, near white; high at night as it is,
@@ -904,8 +840,7 @@ void DrawMoonHd(const Moment& m, const MoonNow& moon, const float sun[3]) {
     x.y = at.y + (u * west[1] + vv * north[1]) * r;
     x.z = at.z + (u * west[2] + vv * north[2]) * r;
     auto c8 = [](float f) { return uint32_t(std::clamp(f, 0.0f, 1.0f) * 255 + 0.5f); };
-    x.colour = alpha << 24 | c8(b * tint[0] * float(ecl[0])) << 16 | c8(b * tint[1] * float(ecl[1])) << 8 |
-               c8(b * tint[2] * float(ecl[2]));
+    x.colour = alpha << 24 | c8(b * tint[0]) << 16 | c8(b * tint[1]) << 8 | c8(b * tint[2]);
     x.u = 0.5f + 0.5f * u, x.v = 0.5f - 0.5f * vv;  // (the texture: east, its right, our west)
   };
   auto mesh = [&]() {
@@ -1330,18 +1265,17 @@ void __cdecl CloudsRenderHook() {
   Where(m.cam[0], m.cam[1], &lat, &lon);
   m.frame = Local(lat, SiderealDegrees(m.jd, lon));
   Precess(m.jd);
-  EclipseNotice(lat, lon, minutes);
   const MoonNow moon = MoonAt(m);
   // A bright moon up washes out the faint stars and the Milky Way: all over
   // (a full moon high: about the fourth magnitude at best), and more round it.
   for (int k = 0; k < 3; k++) m.moon_d[k] = moon.d[k];
   m.moon_radius = moon.radius * g_set.moon_size;
   m.moon_glow = g_set.moonlight
-                    ? float(MoonLit(moon.age) * moon.eclipse) * Smooth(-0.05f, 0.3f, moon.d[2]) * m.night
+                    ? float(MoonLit(moon.age)) * Smooth(-0.05f, 0.3f, moon.d[2]) * m.night
                     : 0;
   m.limit -= 1.6f * m.moon_glow;
   for (int k = 0; k < 3; k++) g_moon_last[k] = moon.d[k];
-  g_moon_light = float(MoonLit(moon.age) * moon.eclipse) * Smooth(0.03f, 0.35f, moon.d[2]) * m.clear;
+  g_moon_light = float(MoonLit(moon.age)) * Smooth(0.03f, 0.35f, moon.d[2]) * m.clear;
   g_night_last = m.night;
   if (m.night > 0.01f && m.clear > 0.01f && (g_set.stars || g_set.planets || g_set.galaxy || g_set.meteors)) {
     DrawSky(m);
@@ -1358,22 +1292,6 @@ void __cdecl CloudsRenderHook() {
   Light sl;
   sl.x = float(sv.x), sl.y = float(sv.y), sl.z = float(sv.z);
   const float sun[3] = {m.frame.To(sl, 0), m.frame.To(sl, 1), m.frame.To(sl, 2)};
-  g_solar = g_set.moon ? SolarAt(m, moon, sun) : SolarNow{};
-  if (g_set.debug) {
-    static uint32_t last = 0;
-    if (g_time_ms - last > 2000) {
-      last = g_time_ms;
-      const float* gs = g_sun_dirs + 3 * (g_sun_index & 15);
-      char line[400];
-      std::snprintf(line, sizeof line,
-                    "NightSky: jd %.4f moon up %.3f (geo %.3f) radius %.4f deg; sun up %.3f; solar %d x %.2f y %.2f "
-                    "ratio %.3f cover %.2f; game sun %.2f %.2f %.2f size %.2f far %.0f; coronas hook %d\n",
-                    m.jd, moon.d[2], moon.geo[2], moon.radius / kDeg, sun[2], int(g_solar.on), g_solar.x, g_solar.y,
-                    g_solar.ratio, g_solar.cover, gs[0], gs[1], gs[2], *reinterpret_cast<const float*>(0x00B7C4DC),
-                    *reinterpret_cast<const float*>(0x00C3EF9C), g_coronas_calls);
-      OutputDebugStringA(line);
-    }
-  }
   if (g_set.moon && m.hd) {  // (HD: its own moon; the game's left out)
     DrawMoonHd(m, moon, sun);
   } else if (g_set.moon) {
@@ -1417,16 +1335,6 @@ bool __cdecl StarCoorsHook(const RwV3d* in, RwV3d* out, float* w, float* h, bool
 // the sky darkens), and their strength the night's as the time cycle has it
 // times the moon's light (a moonless night: faint).
 void __cdecl ShadowHook(float x, float y, float z, float* a, float* b, float* c, float* d, float* e, float* f) {
-  if (g_solar.on && g_solar.cover > 0.01f) {
-    // A solar eclipse: the sun's glow as much less as it's covered, the
-    // day's light and sky dimmer only when most of it is (the eyes adapt).
-    const float light = 1 - 0.8f * Smooth(0.55f, 1.0f, g_solar.cover);
-    float* ambient = reinterpret_cast<float*>(0x00B7C4A0);  // ambient, ambient for objects
-    for (int i = 0; i < 6; i++) ambient[i] *= light;
-    int16_t* colours = reinterpret_cast<int16_t*>(0x00B7C4C4);  // sky top, sky bottom, sun core, sun glow
-    for (int i = 0; i < 6; i++) colours[i] = int16_t(float(colours[i]) * light + 0.5f);
-    for (int i = 9; i < 12; i++) colours[i] = int16_t(float(colours[i]) * (1 - g_solar.cover) + 0.5f);
-  }
   const float night = g_set.moon_shadows ? g_night_last : 0;
   g_shadow_light_on = false;
   if (night > 0.01f && g_moon_last[2] > 0.03f) {
@@ -1446,351 +1354,6 @@ void __cdecl ShadowHook(float x, float y, float z, float* a, float* b, float* c,
       g_shadow_strength[i] = uint16_t(float(g_shadow_strength[i]) * (1 - night) + target[i] * night + 0.5f);
   }
   g_shadow_next(x, y, z, a, b, c, d, e, f);
-}
-
-// ---- eyes and a solar eclipse (single player)
-//
-// Staring at the eclipsed sun (the game's, near the middle of the view, the
-// way to it clear) for a few seconds: CJ reacts as to spray in the face (the
-// game's own CTaskSimpleChoking: coughing, rubbing his eyes), loses a little
-// health (never below 25), the health bar flashes. Again and again: a dazzle
-// and an afterimage in the middle of his view and blurred sight (the game's
-// speed blur), longer each time; forgiven after three minutes. Not in a
-// vehicle, a menu, a cutscene, a scripted scene, a fade, indoors, nor in
-// SA-MP / open.mp.
-namespace eyes {
-auto& player = *reinterpret_cast<uint8_t**>(0x00B7CD98);  // CWorld::Players[0].m_pPed
-using TaskNewFn = void*(__cdecl*)(uint32_t);
-using ChokeCtorFn = void*(__thiscall*)(void*, void*, bool);
-using ChokeUpdateFn = void(__thiscall*)(void*, void*, void*, bool);
-using ActiveTaskFn = void*(__thiscall*)(void*);
-using AddPhysFn = void(__thiscall*)(void*, void*, bool);
-using AliveFn = bool(__thiscall*)(void*);
-using LosFn = bool(__cdecl*)(const RwV3d*, const RwV3d*, bool, bool, bool, bool, bool, bool, bool);
-using SpeedFxFn = void(__cdecl*)(float);
-const auto TaskNew = reinterpret_cast<TaskNewFn>(0x0061A5A0);         // CTask::operator new (the task pool)
-const auto ChokeCtor = reinterpret_cast<ChokeCtorFn>(0x006202C0);     // CTaskSimpleChoking(attacker, teargas)
-const auto ChokeUpdate = reinterpret_cast<ChokeUpdateFn>(0x00620660);  // CTaskSimpleChoking::UpdateChoke
-const auto ActiveTask = reinterpret_cast<ActiveTaskFn>(0x00681720);   // CTaskManager::GetActiveTask
-const auto AddPhys = reinterpret_cast<AddPhysFn>(0x00600DC0);         // CPedIntelligence::AddTaskPhysResponse
-const auto Alive = reinterpret_cast<AliveFn>(0x005E0170);             // CPed::IsAlive
-const auto LineClear = reinterpret_cast<LosFn>(0x0056A490);           // CWorld::GetIsLineOfSightClear
-const auto SpeedFx = reinterpret_cast<SpeedFxFn>(0x00700BE0);         // CPostEffects::SetSpeedFXManualSpeedCurrentFrame
-template <class T> T& At(uintptr_t a) { return *reinterpret_cast<T*>(a); }
-
-float stare = 0;              // seconds looking at it (falls back when not)
-int strikes = 0;              // times hurt lately
-uint32_t last_strike = 0;     // when (game ms)
-uint32_t blur_until = 0, blur_from = 0, glare_from = 0, glare_until = 0, flash_until = 0;
-uint32_t los_at = 0;
-bool los_clear = false, flashing = false;
-
-bool Quiet() {  // (times it mustn't happen)
-  return At<uint8_t>(0x00B7CB49) || At<uint8_t>(0x00B7CB48) || At<uint8_t>(0x00BA67A4) ||  // paused, menu
-         At<uint8_t>(0x00B5F851) || At<uint8_t>(0x00B5F852) || At<uint8_t>(0x00B6F065) ||  // cutscene, widescreen
-         At<uint16_t>(0x00B73566) || At<uint8_t>(0x00B6F079) || At<float>(0x00B6FC24) > 0 ||  // controls off, fading
-         At<uint8_t>(0x00A43088) == 1 || At<int32_t>(0x00B72914) != 0 ||                   // replay, indoors
-         At<int32_t>(0x00B7CE74) != 0 || At<void*>(0x00B7CF28) != nullptr;                 // not playing, two players
-}
-
-// The spray reaction, as the game starts it: on foot and free (no attack
-// under way), the task now made to stop, the choke as his physical response.
-void Choke(uint8_t* ped) {
-  uint8_t* intel = At<uint8_t*>(uintptr_t(ped) + 0x47C);
-  if (!intel) return;
-  uint8_t* tm = intel + 4;
-  if (At<void*>(uintptr_t(tm) + 0x14)) return;  // (an attack under way)
-  void* active = ActiveTask(tm);
-  if (!active) return;
-  void** vt = *reinterpret_cast<void***>(active);
-  const int type = reinterpret_cast<int(__thiscall*)(void*)>(vt[4])(active);  // GetTaskType
-  if (type == 0x107) {  // (already choking: longer)
-    ChokeUpdate(active, ped, nullptr, false);
-    return;
-  }
-  if (type != 0) return;  // (not just on foot)
-  if (!reinterpret_cast<bool(__thiscall*)(void*, void*, int, void*)>(vt[6])(active, ped, 1, nullptr)) return;  // MakeAbortable
-  void* task = TaskNew(0x1C);
-  if (!task) return;
-  ChokeCtor(task, nullptr, false);
-  AddPhys(intel, task, true);
-}
-
-void Strike(uint8_t* ped, uint32_t now) {
-  if (now - last_strike > 180000) strikes = 0;  // (forgiven after three minutes)
-  strikes = std::min(strikes + 1, 6);
-  last_strike = now;
-  Choke(ped);
-  float& health = At<float>(uintptr_t(ped) + 0x540);
-  if (!At<uint8_t>(0x0096916D) && health > 25) {  // (not with the infinite-health cheat; never below 25)
-    health = std::max(25.0f, health - std::min(12.0f, 3.0f * float(strikes)));
-    At<uint32_t>(0x00B7CE7C) = now;  // Players[0].m_nLastTimeEnergyLost
-  }
-  int16_t& flash = At<int16_t>(0x00BAB1DC);  // CHud::m_ItemToFlash
-  if (flash == -1) flash = 4, flashing = true, flash_until = now + 1500;
-  glare_from = now, glare_until = now + 4000 + 3000 * uint32_t(strikes - 1);
-  if (strikes >= 2) blur_from = now, blur_until = now + 4000 * uint32_t(strikes);
-}
-
-void Update(const float cam[3], const float fwd[3], const float sun[3], float dt, uint32_t now) {
-  if (flashing && now > flash_until) {
-    if (At<int16_t>(0x00BAB1DC) == 4) At<int16_t>(0x00BAB1DC) = -1;
-    flashing = false;
-  }
-  if (now < blur_until) {  // (the game's speed blur, eased out)
-    const float left = float(blur_until - now) / float(blur_until - blur_from);
-    SpeedFx(0.6f + 0.3f * left);
-  }
-  uint8_t* ped = player;
-  bool looking = false;
-  if (ped && !Quiet() && !(At<uint32_t>(uintptr_t(ped) + 0x46C) & 0x100) && Alive(ped) && g_solar.on &&
-      g_solar.cover > 0.05f && sun[2] > 0.02f) {
-    const float along = fwd[0] * sun[0] + fwd[1] * sun[1] + fwd[2] * sun[2];
-    if (along > 0.985f) {  // (within about 10 degrees of the middle of the view)
-      if (now - los_at > 150) {
-        los_at = now;
-        const RwV3d a = {cam[0], cam[1], cam[2]}, b = {cam[0] + sun[0] * 800, cam[1] + sun[1] * 800, cam[2] + sun[2] * 800};
-        los_clear = LineClear(&a, &b, true, true, false, true, false, true, false);
-      }
-      looking = los_clear;
-    }
-  }
-  stare = looking ? stare + dt : std::max(0.0f, stare - 0.5f * dt);
-  if (stare > 3.5f && now - last_strike > 4000) {
-    Strike(ped, now);
-    stare = 0;
-  }
-}
-
-// The dazzle, then the afterimage: in the middle of the view where the sun
-// was, bright and warm at first, then a faint green spot fading.
-void DrawGlare(uint32_t now) {
-  if (now >= glare_until || !*g_star_texture) return;
-  const float age = float(now - glare_from) / 1000, span = float(glare_until - glare_from) / 1000;
-  const float dazzle = std::max(0.0f, 1 - age / 1.2f), after = (1 - age / span) * std::min(1.0f, age / 0.8f);
-  const float w = float(g_screen_w), h = float(g_screen_h), size = h * (0.10f + 0.02f * float(strikes));
-  RenderState(kRaster, reinterpret_cast<uintptr_t>(*g_star_texture));
-  RenderState(kZTest, 0);
-  RenderState(kZWrite, 0);
-  RenderState(kVertexAlpha, 1);
-  RenderState(kSrcBlend, kBlendOne);
-  RenderState(kDestBlend, kBlendOne);
-  g_sprite_flag = 0;
-  InitSpriteBuffer();
-  auto c8 = [](float x) { return uint8_t(std::clamp(x, 0.0f, 1.0f) * 255); };
-  if (dazzle > 0)
-    RenderBufferedOneXLUSprite(w * 0.5f, h * 0.5f, 1, size * 1.6f, size * 1.6f, c8(dazzle), c8(dazzle * 0.95f),
-                               c8(dazzle * 0.8f), 255, 1, 255);
-  if (after > 0)
-    RenderBufferedOneXLUSprite(w * 0.5f, h * 0.5f, 1, size, size, c8(0.10f * after), c8(0.28f * after),
-                               c8(0.16f * after), 255, 1, 255);
-  FlushSpriteBuffer();
-}
-}  // namespace eyes
-
-// ---- an eclipse today: a brief help box ------------------------------------------
-// Once a game day: the day looked through every 4 minutes from where you are
-// (the same moon and sun as the sky's): a solar eclipse while the sun is up,
-// the moon over it (its greatest cover); a lunar one while the moon is up, in
-// the earth's shadow (its greatest umbral magnitude; a penumbral one only when
-// deep enough to see). When one is still to come (or under way), the game's
-// help box says so at the top left, briefly, once a day, as play allows; the
-// pause menu's Brief keeps it.
-// CHud::SetHelpMessage 00588BE0 (cdecl text, quick, permanent, add to brief).
-// The Brief (CMessages::AddToPreviousBriefArray 0069DD50) keeps the text's
-// pointer, not a copy, on each of its 20 lines: a buffer of its own for each.
-using HelpFn = void(__cdecl*)(const char*, bool, bool, bool);
-const auto SetHelpMessage = reinterpret_cast<HelpFn>(0x00588BE0);
-
-struct DayEclipse {
-  int solar_at = -1, lunar_at = -1;  // minutes of the greatest phase (-1 none)
-  float solar_cover = 0, solar_ratio = 1, solar_d = 9;
-  double lunar_umbral = -9, lunar_penumbral = -9;
-};
-
-DayEclipse ScanDay(double lat, double lon) {
-  DayEclipse e;
-  for (int t = 0; t < 1440; t += 4) {
-    Moment mm{};
-    mm.jd = Now(float(t));
-    mm.frame = Local(lat, SiderealDegrees(mm.jd, lon));
-    const MoonNow moon = MoonAt(mm);
-    const Vec3 sv = Sun(mm.jd);
-    Light sl;
-    sl.x = float(sv.x), sl.y = float(sv.y), sl.z = float(sv.z);
-    const float sun[3] = {mm.frame.To(sl, 0), mm.frame.To(sl, 1), mm.frame.To(sl, 2)};
-    if (sun[2] > -0.01f) {
-      const SolarNow so = SolarAt(mm, moon, sun);
-      if (so.on && so.cover > e.solar_cover) {
-        e.solar_cover = so.cover, e.solar_at = t, e.solar_ratio = so.ratio;
-        e.solar_d = std::sqrt(so.x * so.x + so.y * so.y);
-      }
-    }
-    if (moon.d[2] > 0) {
-      // The moon's middle from the shadow's axis (opposite the sun, from the
-      // earth's middle), against the shadow's radii, in the moon's diameters.
-      const float anti[3] = {-sun[0], -sun[1], -sun[2]};
-      const double sep = std::acos(std::clamp(double(Dot(moon.geo, anti)), -1.0, 1.0)) / kDeg;
-      const double r = MoonRadiusDeg(MoonDistanceKm(mm.jd));
-      const double umbral = (moon.umbra + r - sep) / (2 * r), penumbral = (moon.penumbra + r - sep) / (2 * r);
-      if (umbral > e.lunar_umbral) e.lunar_umbral = umbral, e.lunar_at = umbral > 0 ? t : e.lunar_at;
-      if (penumbral > e.lunar_penumbral) {
-        e.lunar_penumbral = penumbral;
-        if (e.lunar_umbral <= 0 && penumbral > 0) e.lunar_at = t;
-      }
-    }
-  }
-  return e;
-}
-
-bool NoticeQuiet() {  // (not while the game holds the screen)
-  using eyes::At;
-  return At<uint8_t>(0x00B7CB49) || At<uint8_t>(0x00B7CB48) || At<uint8_t>(0x00BA67A4) ||  // paused, menu
-         At<uint8_t>(0x00B5F851) || At<uint8_t>(0x00B5F852) || At<uint8_t>(0x00B6F065) ||  // cutscene, widescreen
-         At<uint8_t>(0x00B6F079) || At<float>(0x00B6FC24) > 0 ||                           // fading
-         At<uint8_t>(0x00A43088) == 1 || At<int32_t>(0x00B7CE74) != 0;                     // replay, not playing
-}
-
-void EclipseNotice(double lat, double lon, float minutes) {
-  if (!g_set.eclipse_notice || !g_set.moon || g_multiplayer) return;
-  static int64_t day = INT64_MIN, shown = INT64_MIN;
-  static DayEclipse e;
-  const int64_t today = int64_t(std::llround(Now(0) * 24));  // (the date, as Now gives it)
-  if (today != day) {
-    day = today;
-    e = ScanDay(lat, lon);
-  }
-  if (shown == today || NoticeQuiet()) return;
-  static char texts[20][200];
-  static int next = 0;
-  char* text = texts[next];
-  constexpr size_t kText = sizeof texts[0];
-  auto clock = [](int t, char* out) { std::snprintf(out, 8, "%02d:%02d", t / 60, t % 60); };
-  char at[8];
-  const bool solar = e.solar_at >= 0 && e.solar_cover > 0.01f && float(e.solar_at) > minutes - 60;
-  const bool lunar = e.lunar_at >= 0 && (e.lunar_umbral > 0 || e.lunar_penumbral > 0.6) && float(e.lunar_at) > minutes - 60;
-  if (solar && (!lunar || e.solar_at <= e.lunar_at)) {
-    clock(e.solar_at, at);
-    const char* kind = e.solar_ratio < 1 && e.solar_d + e.solar_ratio <= 1 ? "an annular"
-                       : e.solar_cover >= 0.999f                           ? "a total"
-                                                                           : "a partial";
-    std::snprintf(text, kText, "Today at %s: %s solar eclipse, %d%% of the sun covered. Don't stare at it.", at,
-                  kind, int(std::lround(e.solar_cover * 100)));
-  } else if (lunar) {
-    clock(e.lunar_at, at);
-    const char* when = e.lunar_at >= 18 * 60 || e.lunar_at < 6 * 60 ? "Tonight" : "Today";
-    if (e.lunar_umbral >= 1)
-      std::snprintf(text, kText, "%s at %s: a total lunar eclipse, the moon red in the earth's shadow.", when, at);
-    else if (e.lunar_umbral > 0)
-      std::snprintf(text, kText, "%s at %s: a partial lunar eclipse, %d%% of the moon in the earth's shadow.",
-                    when, at, int(std::lround(std::min(e.lunar_umbral, 1.0) * 100)));
-    else
-      std::snprintf(text, kText, "%s at %s: a penumbral lunar eclipse, the moon a little dimmed.", when, at);
-  } else {
-    return;
-  }
-  shown = today;
-  next = (next + 1) % 20;
-  SetHelpMessage(text, true, false, true);
-}
-
-
-// After the game's coronas (CCoronas::Render, 0x6FAEC0, its one call), the
-// sun among them: in a solar eclipse the moon over it, a disc the sky's
-// colour where the sun is (the game's sun, wherever the game has it: the
-// moon placed against it as it really is against the real one, to its
-// size), leaving the uncovered part: a crescent, a ring.
-constexpr uintptr_t kCoronasCall = 0x0053E18E;
-using VoidFn = void(__cdecl*)();
-VoidFn g_coronas_next = nullptr;
-uint32_t g_eyes_ms = 0;
-void __cdecl CoronasHook() {
-  g_coronas_next();
-  g_coronas_calls++;
-  if (g_set.eclipse_eyes && !g_multiplayer) {
-    const uint32_t now = g_time_ms;
-    const float dt = g_eyes_ms && now > g_eyes_ms ? std::min(float(now - g_eyes_ms) / 1000, 0.25f) : 0;
-    g_eyes_ms = now;
-    float cam[3], fwd[3], sun[3];
-    Camera(cam, fwd);
-    for (int k = 0; k < 3; k++) sun[k] = g_sun_dirs[3 * (g_sun_index & 15) + k];
-    Normalize(sun);
-    eyes::Update(cam, fwd, sun, dt, now);
-    eyes::DrawGlare(now);
-    if (g_set.debug) {
-      static uint32_t last = 0;
-      if (now - last > 2000) {
-        last = now;
-        char line[200];
-        std::snprintf(line, sizeof line, "NightSky eyes: looking %.3f clear %d stare %.1f strikes %d quiet %d\n",
-                      fwd[0] * sun[0] + fwd[1] * sun[1] + fwd[2] * sun[2], int(eyes::los_clear), eyes::stare,
-                      eyes::strikes, int(eyes::Quiet()));
-        OutputDebugStringA(line);
-      }
-    }
-  }
-  if (!g_solar.on) return;
-  float s[3];
-  for (int k = 0; k < 3; k++) s[k] = g_sun_dirs[3 * (g_sun_index & 15) + k];
-  Normalize(s);
-  if (s[2] < -0.1f) return;
-  float cam[3], fwd[3];
-  Camera(cam, fwd);
-  // Drawn over what is there (no depth test: at the far distance it lost to
-  // the depth buffer and never showed), so only while the sun itself is in
-  // view: the line to it clear of buildings, objects and vehicles (checked
-  // every 150 ms), as the game's own sun glow fades when it isn't.
-  static uint32_t sun_los_at = 0;
-  static bool sun_clear = true;
-  if (g_time_ms - sun_los_at > 150 || g_time_ms < sun_los_at) {
-    sun_los_at = g_time_ms;
-    const RwV3d a = {cam[0], cam[1], cam[2]}, b = {cam[0] + s[0] * 800, cam[1] + s[1] * 800, cam[2] + s[2] * 800};
-    sun_clear = eyes::LineClear(&a, &b, true, true, false, true, false, true, false);
-  }
-  if (!sun_clear) return;
-  const float away = *reinterpret_cast<const float*>(0x00C3EF9C) * 0.95f;  // (where the game puts its sun)
-  const float size = *reinterpret_cast<const float*>(0x00B7C4DC);         // its m_fSunSize
-  const float core = size * 2.7335f * 0.45f;  // (the bright disc in its corona, world units out there)
-  float right[3] = {s[1], -s[0], 0};
-  Normalize(right);
-  const float up[3] = {right[1] * s[2] - right[2] * s[1], right[2] * s[0] - right[0] * s[2],
-                       right[0] * s[1] - right[1] * s[0]};
-  float at[3];
-  for (int k = 0; k < 3; k++) at[k] = cam[k] + s[k] * away + (right[k] * g_solar.x + up[k] * g_solar.y) * core;
-  const float r = core * g_solar.ratio;
-  // The sky's colour at the sun's height (the game's sky: bottom to top).
-  const int16_t* sky = reinterpret_cast<const int16_t*>(0x00B7C4C4);
-  const float t = Clamp01(s[2] * 2);
-  auto ch = [&](int i) { return uint32_t(std::clamp(int(float(sky[3 + i]) * (1 - t) + float(sky[i]) * t), 0, 255)); };
-  const uint32_t colour = g_set.debug ? 0xFFFF0000u : 0xFF000000u | ch(0) << 16 | ch(1) << 8 | ch(2);  // (Debug: red)
-  constexpr int kSegs = 32;
-  Im3DVertex v[kSegs + 1];
-  uint16_t idx[kSegs * 3];
-  v[0] = {};
-  v[0].x = at[0], v[0].y = at[1], v[0].z = at[2], v[0].colour = colour;
-  for (int i = 0; i < kSegs; i++) {
-    const float a = 6.2831853f * float(i) / kSegs;
-    Im3DVertex& x = v[1 + i];
-    x = {};
-    x.x = at[0] + (right[0] * std::cos(a) + up[0] * std::sin(a)) * r;
-    x.y = at[1] + (right[1] * std::cos(a) + up[1] * std::sin(a)) * r;
-    x.z = at[2] + (right[2] * std::cos(a) + up[2] * std::sin(a)) * r;
-    x.colour = colour;
-    idx[3 * i] = 0, idx[3 * i + 1] = uint16_t(1 + i), idx[3 * i + 2] = uint16_t(1 + (i + 1) % kSegs);
-  }
-  const uintptr_t was[] = {GetRenderState(kFog), GetRenderState(kCull)};
-  RenderState(kRaster, 0);
-  RenderState(kZTest, 0);
-  RenderState(kZWrite, 0);
-  RenderState(kVertexAlpha, 0);
-  RenderState(kFog, 0);
-  RenderState(kCull, kCullNone);
-  if (Im3DTransform(v, uint32_t(std::size(v)), nullptr, kIm3DFlags)) {
-    Im3DRenderIndexed(kTriList, idx, int(std::size(idx)));
-    Im3DEnd();
-  }
-  RenderState(kFog, was[0]);
-  RenderState(kCull, was[1]);
 }
 
 void __cdecl RealTimeShadowHook(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g) {
@@ -1843,10 +1406,6 @@ void Install() {
   if (uintptr_t to = CallTarget(kShadowCall)) {
     g_shadow_next = reinterpret_cast<ShadowFn>(to);
     Redirect(kShadowCall, reinterpret_cast<void*>(&ShadowHook));
-  }
-  if (uintptr_t to = CallTarget(kCoronasCall)) {
-    g_coronas_next = reinterpret_cast<VoidFn>(to);
-    Redirect(kCoronasCall, reinterpret_cast<void*>(&CoronasHook));
   }
   if (uintptr_t to = CallTarget(kRealTimeShadowCall)) {
     g_rt_shadow_next = reinterpret_cast<RealTimeShadowFn>(to);

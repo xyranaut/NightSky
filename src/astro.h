@@ -53,24 +53,11 @@ Vec3 FromEcliptic(double lambda, double beta, double obliquity);
 // (degrees, of the date).
 void MoonSun(double jd, double* lambda, double* beta, double* sun);
 // The moon's distance from the earth's middle (km; its main terms, about
-// 100 km) and the sun's (astronomical units).
+// 100 km).
 double MoonDistanceKm(double jd);
-double SunDistanceAu(double jd);
-// Their radii as seen (degrees) at those distances.
+// Its radius as seen (degrees) at that distance.
 double MoonRadiusDeg(double km);
-double SunRadiusDeg(double au);
-// The earth's shadow where the moon is: the umbra's and penumbra's radii
-// (degrees, round the point opposite the sun, as from the earth's middle).
-void EarthShadow(double jd, double* umbra, double* penumbra);
-// The light on a point of the moon `gap` degrees from the shadow's middle
-// (1 outside it): its brightness, and per colour in rgb (deep in the umbra
-// dim red, from sunlight bent through the earth's air).
-double EclipseLight(double gap, double umbra, double penumbra, double rgb[3]);
 // How much of the moon is lit (0 new, 1 full), from its age.
 double MoonLit(double age);
-// How much light the moon keeps in the earth's shadow: 1 outside it, a
-// little in the penumbra less, about 0.05 deep in the umbra (a lunar
-// eclipse: 9 December 1992, total over the Americas).
-double MoonEclipse(double jd);
 
 }  // namespace nightsky

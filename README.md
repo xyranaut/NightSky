@@ -27,21 +27,6 @@ low in the south. NightSky replaces them with:
   seas and craters as the eye sees them, lit from the sun's side as it really
   is (crescent, quarter, gibbous, full), the earth's faint light on the rest
   beside a thin crescent, a glow round it.
-- **Eclipses:** each one there really was, where it could be seen, worked out
-  from the moon's and sun's paths (the full lunar theory: to the minute). In
-  1992: the sun 82% covered as it set over Los Santos on 4 January (the day
-  dimming by it; the moon's dark disc over the game's sun doesn't show yet in
-  this version), the moon partly in the
-  earth's shadow on the evening of 14 June, and on 9 December the moon rising
-  still partly eclipsed after its total eclipse. In a lunar eclipse the
-  earth's shadow crosses the moon's face with its curved edge, the moon in it
-  a dim copper red. On a day with one to be seen, a brief help box at the top
-  left says when ("Today at 16:52: an annular solar eclipse, 82% of the sun
-  covered"), and the pause menu's Brief keeps it. Stare at an eclipsed sun
-  for a few seconds and it hurts, as it would: CJ rubs his eyes and coughs as
-  if sprayed in the face and loses a little health (never below a quarter);
-  keep doing it and an afterimage and blurred sight stay with him a while
-  longer each time (single player only).
 - **Meteors:** only as many as there really are. The year's showers on their
   real dates and hours (from where the earth is in its orbit, so 1992's own),
   each rising and falling to its peak at its real rate from the
@@ -129,11 +114,9 @@ as it does:
 | ![Full moon over the desert](screenshots/full-moon-desert.jpg)<br>**A full moon:** the bright stars only | ![No moon over the desert](screenshots/no-moon-desert.jpg)<br>**No moon:** the Milky Way |
 | ![A moon shadow](screenshots/shadow-full-moon.jpg)<br>**A moon shadow** under the full moon | ![No moon shadow](screenshots/shadow-no-moon.jpg)<br>**No moon, no shadow** |
 
-**Eclipses and meteors:**
+**A meteor:**
 
-| | |
-|---|---|
-| ![The partial lunar eclipse of June 1992](screenshots/eclipse-lunar-partial-jun-1992.jpg)<br>**14 June 1992, 21:58:** the partial lunar eclipse, the moon low and reddened in the earth's shadow | ![A meteor](screenshots/meteor.jpg)<br>**A meteor** with its short-lived trail |
+![A meteor](screenshots/meteor.jpg)<br>**A meteor** with its short-lived trail
 
 ## Where and when
 
@@ -179,8 +162,6 @@ They're the same plugin: `Style` in `NightSky.ini` says which.
 | `CityLights` | 1: the places' lights wash the sky out over them and glow on the horizon |
 | `EyeAdaptation` | 1: the faint stars come out as your eyes get used to the dark |
 | `Moonlight` | 1: a bright moon washes out the faint stars |
-| `EclipseEyes` | 1: staring at a solar eclipse hurts CJ's eyes (single player) |
-| `EclipseNotice` | 1: on a day with an eclipse you can see, a brief help box at the top left says when ("Today at 16:52: an annular solar eclipse, 82% of the sun covered"), once that day, and the pause menu's Brief keeps it (single player) |
 | `MoonShadows` | 1: at night the shadows fall away from the moon, as strong as its light (none to speak of on a moonless night) |
 | `Meteors` | 1: meteors, and the showers on their nights |
 | `Date` | `Story` (1992 on, as the game's days pass), `Today` (your computer's date) or `Fixed` (`Year`, `Month`, `Day`) |
@@ -229,12 +210,6 @@ the calls placing the moon and the game's own stars.
   observer counts it: its zenithal hourly rate, times the height of its
   radiant (the sine), times its population index to the power of the sky's
   limiting magnitude less 6.5.
-- **Eclipses:** a lunar eclipse shades each point of HD Sky's moon by where
-  it is in the earth's shadow (the umbra and penumbra as big as they are at
-  the moon's distance, widened 2% for the air). In a solar eclipse the sun's
-  glow and the day's light are dimmed by how much of the sun is covered, and a
-  disc the sky's colour is meant to stand where the moon really is against the
-  sun, after the game's sun (not showing yet in this version).
 - **Moon shadows:** at night, the light the game's shadows are cast from is
   turned toward the moon (for the shadows alone: the game's sun and its glow
   stay where they are), and their strength set by the moon's light.

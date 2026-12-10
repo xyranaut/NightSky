@@ -172,8 +172,7 @@ void Planets(double jd, PlanetSeen out[kPlanets]) {
 }
 
 // The moon: ELP-2000/82's main periodic terms as Meeus gives them
-// (Astronomical Algorithms, chapter 47: about 10 arcseconds, 0.003 degrees,
-// enough for eclipses to the minute). Each row: the multiples of D, M, M'
+// (Astronomical Algorithms, chapter 47: about 10 arcseconds, 0.003 degrees). Each row: the multiples of D, M, M'
 // and F; the longitude's sine coefficient and the distance's cosine one
 // (millionths of a degree, metres) or the latitude's sine one.
 struct LunarTerm {
@@ -281,56 +280,7 @@ double MoonLit(double age) { return 0.5 * (1 - std::cos(2 * kPi * age)); }
 
 double MoonDistanceKm(double jd) { return Lunar(jd).km; }
 
-double SunDistanceAu(double jd) {
-  double lon, au;
-  Solar(jd, &lon, &au);
-  return au;
-}
-
 double MoonRadiusDeg(double km) { return std::asin(1737.4 / km) / kDeg; }
-double SunRadiusDeg(double au) { return 0.266563 / au; }
-
-void EarthShadow(double jd, double* umbra, double* penumbra) {
-  // (from the earth's middle, at the moon's distance: the moon's parallax and
-  // the sun's, less or plus the sun's radius; the air widens both 2%)
-  const double km = MoonDistanceKm(jd), au = SunDistanceAu(jd);
-  const double pm = std::asin(6378.14 / km) / kDeg, ps = 8.794 / 3600 / au, ss = SunRadiusDeg(au);
-  *umbra = 1.02 * (pm + ps - ss);
-  *penumbra = 1.02 * (pm + ps + ss);
-}
-
-double EclipseLight(double gap, double umbra, double penumbra, double rgb[3]) {
-  // (the penumbra: the part of the sun still seen from there; the umbra: only
-  // the light bent through the earth's air, sunsets' red, brighter toward its
-  // edge)
-  const double sun = std::clamp((gap - umbra) / (penumbra - umbra), 0.0, 1.0);
-  const double seen = sun * sun * (3 - 2 * sun);
-  const double edge = std::clamp(gap / umbra, 0.0, 1.0);
-  const double red[3] = {0.050, 0.016, 0.006};
-  // (rgb as the eye sees it, which compresses light: a sliver at a third of
-  // the full moon's still looks bright beside the umbra's red; the return,
-  // the light itself, for how much it lights the sky)
-  for (int k = 0; k < 3; k++) rgb[k] = std::pow(seen + (1 - seen) * red[k] * (0.4 + 1.6 * edge * edge), 0.45);
-  return seen + (1 - seen) * 0.02 * (0.4 + 1.6 * edge * edge);
-}
-
-double MoonEclipse(double jd) {
-  double lambda, beta, sun;
-  MoonSun(jd, &lambda, &beta, &sun);
-  // The moon's middle's distance from the shadow's middle (opposite the
-  // sun), degrees; its light averaged over the disc (its middle and six
-  // points round it).
-  const double dl = Wrap360(lambda - sun) - 180;
-  double umbra, penumbra, rgb[3];
-  EarthShadow(jd, &umbra, &penumbra);
-  const double r = MoonRadiusDeg(MoonDistanceKm(jd)) * 0.65;
-  double sum = EclipseLight(std::sqrt(dl * dl + beta * beta), umbra, penumbra, rgb);
-  for (int i = 0; i < 6; i++) {
-    const double a = i * kPi / 3, x = dl + r * std::cos(a), y = beta + r * std::sin(a);
-    sum += EclipseLight(std::sqrt(x * x + y * y), umbra, penumbra, rgb);
-  }
-  return sum / 7;
-}
 
 void Moon(double jd, Vec3* dir, double* age) {
   double lambda, beta, sun;
